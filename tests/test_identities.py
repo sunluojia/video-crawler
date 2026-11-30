@@ -2,20 +2,24 @@
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from video_crawler import identities
+from video_crawler import crawl, identities
 from video_crawler.api import control_api
 from video_crawler.browser import Browsers, Session
-from video_crawler.errors import Wait
+from video_crawler.errors import Retry, Wait
 from video_crawler.identities import Identity, IdentityPool
-from video_crawler.runner import Runner
-from video_crawler.scheduler import Lease, Scheduler
+from video_crawler.runner import CRAWL_CREATOR, Runner
+from video_crawler.scheduler import ClaimedTask, Lease, Scheduler
 from video_crawler.settings import Settings
 from video_crawler.store import IdentityStore
 
@@ -23,10 +27,14 @@ TOKEN = "t" * 16
 
 
 @pytest.fixture
-def pool(tmp_path) -> IdentityPool:
+def store() -> Mock:
+    return Mock(spec=IdentityStore)
+
+
+@pytest.fixture
+def pool(tmp_path: Path, store: Mock) -> IdentityPool:
     """调度中心分给本机 3 个。"""
-    settings = Settings(service_token=TOKEN, profile_root=tmp_path)
-    store = Mock(spec=IdentityStore)
+    settings = Settings(service_token=SecretStr(TOKEN), profile_root=tmp_path)
     pool = IdentityPool(settings, store, Scheduler(settings), Browsers("chrome"))
     pool.target = 3
     pool.browser = "146"
@@ -39,9 +47,8 @@ def control(pool: IdentityPool) -> TestClient:
     return TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"})
 
 
-def add(pool: IdentityPool, name: str, **fields) -> Identity:
+def add(pool: IdentityPool, name: str, *, warmed: bool = True, **fields: Any) -> Identity:
     """放进池里一个身份；warmed 为真时带着刚预热好的 token。"""
-    warmed = fields.pop("warmed", True)
     identity = Identity(name, browser="146", **fields)
     if warmed:
         cookies = {"tt_chain_token": "TOKEN-VALUE", "sessionid": "COOKIE-VALUE"}
@@ -52,7 +59,7 @@ def add(pool: IdentityPool, name: str, **fields) -> Identity:
     return identity
 
 
-def test_snapshot_shows_states_and_recent_rates_without_cookies(pool):
+def test_snapshot_shows_states_and_recent_rates_without_cookies(pool: IdentityPool) -> None:
     add(pool, "ready")
     add(pool, "busy", busy=True)
     add(pool, "cooling", fails=1, cooldown_until=time.time() + 60, warmed=False)
@@ -92,7 +99,7 @@ def test_snapshot_shows_states_and_recent_rates_without_cookies(pool):
     assert pool.snapshot()["short_since"] is None  # 补够了马上清掉
 
 
-def test_the_pool_tops_up_to_what_the_scheduler_assigns(pool):
+def test_the_pool_tops_up_to_what_the_scheduler_assigns(pool: IdentityPool) -> None:
     pool.target = 0
     assert pool._next() is None  # 第一次心跳拿到数量之前不新建
     pool.target = 2
@@ -108,35 +115,41 @@ def test_the_pool_tops_up_to_what_the_scheduler_assigns(pool):
     assert pool._next() is blocked  # 无法新建时，冷却结束的资料仍能恢复
 
 
-def test_take_prefers_the_exact_cached_identity_only_if_it_is_available(pool):
+def test_take_prefers_the_exact_cached_identity_only_if_it_is_available(pool: IdentityPool) -> None:
     first = add(pool, "first")
     preferred = add(pool, "second", fails=1)
     assert pool.take(preferred_id=preferred.id) is preferred
     assert pool.take(preferred_id=preferred.id) is first
 
 
-async def test_identity_metadata_is_restored_without_a_session_and_persisted_without_cookies(pool):
+async def test_identity_metadata_is_restored_without_a_session_and_persisted_without_cookies(
+    pool: IdentityPool, store: Mock
+) -> None:
     existing = Identity("a123456789ab", fails=2)
     orphan = "b123456789ab"
     pool._root.joinpath(existing.id).mkdir()
     pool._root.joinpath(orphan).mkdir()
-    pool._store.records.return_value = [existing.record(), Identity("../unsafe").record()]
+    previous_record = existing.record()
+    del previous_record["listing_fails"]
+    store.records.return_value = [previous_record, Identity("../unsafe").record()]
 
     await pool.restore()
     assert set(pool.identities) == {existing.id, orphan}
     ready = pool.identities[existing.id]
-    assert ready.fails == 2 and ready.session is None
+    assert ready.fails == 2 and ready.listing_fails == 0 and ready.session is None
     pool.refreshed(ready, Session({"tt_chain_token": "test-token"}, "ua", "146"))
     pool.give_back(ready)
     await pool.persist()
 
-    [saved] = pool._store.save.call_args.args[0]
+    [saved] = store.save.call_args.args[0]
     assert saved == ready.record()
     assert {"session", "token", "cookies"}.isdisjoint(saved)
     assert pool._dirty == {}
 
 
-def test_refill_recovers_expired_profiles_before_refreshing_live_sessions(pool):
+def test_refill_recovers_expired_profiles_before_refreshing_live_sessions(
+    pool: IdentityPool,
+) -> None:
     expiring = add(pool, "expiring")
     expiring.warmed_at -= identities.REFRESH_AFTER
     expired = add(pool, "expired")
@@ -146,19 +159,23 @@ def test_refill_recovers_expired_profiles_before_refreshing_live_sessions(pool):
     add(pool, "cooling", warmed=False, fails=1, cooldown_until=time.time() + 60)
 
     assert pool._next() is expired
-    pool.refreshed(expired, expiring.session)
+    session = expiring.session
+    assert session is not None
+    pool.refreshed(expired, session)
 
     created = pool._next()
     assert created is not None and created.id not in pool.identities
     created.browser = pool.browser
-    pool.refreshed(created, expiring.session)
+    pool.refreshed(created, session)
     pool.identities[created.id] = created
     assert pool._next() is expiring
 
 
-async def test_success_and_blocked_return_refill_without_waiting_for_poll(pool, monkeypatch):
+async def test_success_and_blocked_return_refill_without_waiting_for_poll(
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(identities, "CHECK_EVERY", 60)
-    completed = asyncio.Queue()
+    completed: asyncio.Queue[Identity] = asyncio.Queue()
 
     async def warm(identity: Identity) -> bool:
         identity.browser = pool.browser
@@ -188,54 +205,43 @@ async def test_success_and_blocked_return_refill_without_waiting_for_poll(pool, 
             await loop
 
 
-async def test_repeated_empty_listings_cool_and_rewarm_only_the_affected_identity(
-    pool, monkeypatch
-):
+def test_repeated_empty_listings_cool_only_the_affected_identity(
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pool.target = 2
+    invalidate = Mock()
+    monkeypatch.setattr(pool._browsers, "invalidate", invalidate)
     affected = add(pool, "affected")
     healthy = add(pool, "healthy")
     session = affected.session
     for count in range(1, identities.COUNTED_FAILS):
-        assert pool.take(preferred_id=affected.id) is affected
+        assert pool.take(for_listing=True, preferred_id=affected.id) is affected
         pool.give_back(affected, "empty_response")
-        assert affected.listing_fails == count and affected.cooldown_until == 0
-        assert affected.session is session and pool.summary()["ready"] == 2
+        assert affected.listing_fails == count and affected.listing_refresh_at is None
+        assert pool.summary()["ready"] == 2
 
-    assert pool.take() is healthy
+    invalidate.assert_not_called()
+    assert pool.take(for_listing=True) is healthy
     pool.give_back(healthy)
-    assert pool.take(preferred_id=affected.id) is affected
+    assert pool.take(for_listing=True, preferred_id=affected.id) is affected
     pool.give_back(affected, "empty_response")
+    invalidate.assert_called_once_with(pool.profile(affected))
     state = next(item for item in pool.snapshot()["items"] if item["id"] == affected.id)
     assert state["state"] == "cooling" and state["fails"] == identities.COUNTED_FAILS
-    assert affected.session is None
-    assert pool.available() == [healthy]
+    assert affected.session is session and affected.cooldown_until == 0
+    assert affected.listing_refresh_at is not None
+    assert pool.available_for_crawl() == [healthy]
+    assert pool.download_credentials(affected.id) == ("ua", "TOKEN-VALUE")
     assert pool.profile(affected).is_dir()
     replacement = pool._next()
     assert replacement is not None and replacement.id not in pool.identities
 
-    affected.cooldown_until = time.time() - 1
-    assert pool._next() is affected
-    lease = Lease("lease", "proxy:test", {"kind": "proxy"})
-    monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(return_value=lease))
-    monkeypatch.setattr(pool._scheduler, "release", AsyncMock())
 
-    @asynccontextmanager
-    async def open_browser(profile, route, *, warming):
-        assert (profile, route, warming) == (pool.profile(affected), lease.route, True)
-        yield SimpleNamespace(goto=AsyncMock(), wait_for_selector=AsyncMock())
-
-    monkeypatch.setattr(pool._browsers, "open", open_browser)
-    renewed = Session({"tt_chain_token": "renewed"}, "ua", "146")
-    monkeypatch.setattr(identities, "session_of", AsyncMock(return_value=renewed))
-    assert await pool._warm(affected)
-    assert affected.session is renewed and affected.listing_fails == 0
-    assert pool.available() == [affected, healthy]
-
-
-def test_listing_results_are_independent_of_download_feedback(pool):
+def test_listing_results_are_independent_of_download_feedback(pool: IdentityPool) -> None:
     identity = add(pool, "shared", fails=1)
+    assert identity.session is not None
     token = identity.session.token
-    pool.take()
+    pool.take(for_listing=True)
     pool.give_back(identity, "empty_response")
     pool.record_download(identity.id, blocked=False, succeeded=True, token=token)
     assert identity.fails == 0 and identity.listing_fails == 1
@@ -246,15 +252,15 @@ def test_listing_results_are_independent_of_download_feedback(pool):
     pool.give_back(identity, "ok")
     assert identity.listing_fails == 1
 
-    pool.take()
+    pool.take(for_listing=True)
     pool.give_back(identity, "listing_ok")
     assert identity.listing_fails == 0
 
 
-def test_empty_listings_never_advance_the_download_retirement_counter(pool):
+def test_empty_listings_never_advance_the_download_retirement_counter(pool: IdentityPool) -> None:
     identity = add(pool, "shared", fails=identities.RETIRE_FAILS - 1)
     for _ in range(identities.COUNTED_FAILS):
-        pool.take()
+        pool.take(for_listing=True)
         pool.give_back(identity, "empty_response")
 
     assert identity.fails == identities.RETIRE_FAILS - 1
@@ -262,8 +268,11 @@ def test_empty_listings_never_advance_the_download_retirement_counter(pool):
     assert pool.profile(identity).is_dir()
 
 
-def test_delayed_download_feedback_preserves_the_current_borrow_and_retirement(pool):
+def test_delayed_download_feedback_preserves_the_current_borrow_and_retirement(
+    pool: IdentityPool,
+) -> None:
     identity = add(pool, "shared", fails=identities.RETIRE_FAILS - 2)
+    assert identity.session is not None
     token = identity.session.token
     assert pool.take() is identity
 
@@ -284,7 +293,9 @@ def test_delayed_download_feedback_preserves_the_current_borrow_and_retirement(p
     assert (snapshot["download_total"], snapshot["download_blocked"]) == (4, 3)
 
 
-async def test_a_download_waiting_for_an_identity_times_out_as_a_resource_wait(pool, monkeypatch):
+async def test_a_download_waiting_for_an_identity_times_out_as_a_resource_wait(
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(identities, "DOWNLOAD_IDENTITY_WAIT", 0)
     identity = add(pool, "busy")
     assert pool.take() is identity
@@ -293,7 +304,9 @@ async def test_a_download_waiting_for_an_identity_times_out_as_a_resource_wait(p
     assert error.value.seconds == 10 and identity.busy
 
 
-async def test_failed_warm_gives_another_profile_a_chance(pool, monkeypatch):
+async def test_failed_warm_gives_another_profile_a_chance(
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(identities, "CHECK_EVERY", 0)
     failing = add(pool, "failing", warmed=False, busy=True)
     other = add(pool, "other", warmed=False)
@@ -308,11 +321,13 @@ async def test_failed_warm_gives_another_profile_a_chance(pool, monkeypatch):
     assert pool._next() is failing
 
 
-async def test_warming_can_resize_and_reserves_each_profile_and_target_slot(pool, monkeypatch):
+async def test_warming_can_resize_and_reserves_each_profile_and_target_slot(
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(identities, "CHECK_EVERY", 0.01)
     stale = add(pool, "stale", warmed=False)
-    started = asyncio.Queue()
-    gates = {}
+    started: asyncio.Queue[Identity] = asyncio.Queue()
+    gates: dict[str, asyncio.Event] = {}
 
     async def warm(identity: Identity) -> bool:
         gates[identity.id] = asyncio.Event()
@@ -363,19 +378,21 @@ async def test_warming_can_resize_and_reserves_each_profile_and_target_slot(pool
 
 
 async def test_stopping_parallel_warmers_returns_leases_and_removes_unfinished_profiles(
-    pool, monkeypatch
-):
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     leases = [Lease(f"lease-{i}", "203.0.113.1", {"kind": "direct"}) for i in range(2)]
     monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(side_effect=leases))
     release = AsyncMock()
     monkeypatch.setattr(pool._scheduler, "release", release)
-    opened = asyncio.Queue()
+    opened: asyncio.Queue[Path] = asyncio.Queue()
 
     @asynccontextmanager
-    async def open_profile(profile, route, *, warming):
+    async def open_profile(
+        profile: Path, route: dict[str, Any], *, warming: bool
+    ) -> AsyncIterator[SimpleNamespace]:
         profile.mkdir(exist_ok=True)
 
-        async def goto(*args, **kwargs):
+        async def goto(*args: object, **kwargs: object) -> None:
             opened.put_nowait(profile)
             await asyncio.Future()
 
@@ -397,7 +414,7 @@ async def test_stopping_parallel_warmers_returns_leases_and_removes_unfinished_p
     assert pool.snapshot()["warming"] == 0
 
 
-def test_refresh_and_retire_from_the_page(pool):
+def test_refresh_and_retire_from_the_page(pool: IdentityPool) -> None:
     pool.target = 1
     ready, busy = add(pool, "ready"), add(pool, "busy", busy=True)
     client = control(pool)
@@ -412,10 +429,21 @@ def test_refresh_and_retire_from_the_page(pool):
     assert busy.id in pool.identities
 
 
+type PressurePool = tuple[IdentityPool, list[float]]
+
+
 @pytest.fixture
-def pressure_pool(tmp_path, monkeypatch):
-    settings = Settings(service_token=TOKEN, profile_root=tmp_path, crawl_policy_enabled=True)
-    pool = IdentityPool(settings, Mock(spec=IdentityStore), Scheduler(settings), Browsers("chrome"))
+def pressure_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        service_token=SecretStr(TOKEN), profile_root=tmp_path, crawl_policy_enabled=True
+    )
+
+
+@pytest.fixture
+def pressure_pool(
+    pressure_settings: Settings, store: Mock, monkeypatch: pytest.MonkeyPatch
+) -> PressurePool:
+    pool = IdentityPool(pressure_settings, store, Scheduler(pressure_settings), Browsers("chrome"))
     pool.target, pool.browser = 3, "146"
     now = [100.0]
     monkeypatch.setattr(
@@ -424,12 +452,229 @@ def pressure_pool(tmp_path, monkeypatch):
     return pool, now
 
 
-async def test_empty_list_session_hold_keeps_download_and_respects_manual_refresh(pressure_pool):
+@pytest.fixture
+def warm_session(pressure_pool: PressurePool, monkeypatch: pytest.MonkeyPatch) -> Session:
+    pool, _ = pressure_pool
+    lease = Lease("warm", "203.0.113.1", {"kind": "direct"})
+    monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(return_value=lease))
+    monkeypatch.setattr(pool._scheduler, "release", AsyncMock())
+
+    @asynccontextmanager
+    async def open_browser(
+        profile: Path, route: dict[str, Any], *, warming: bool
+    ) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(goto=AsyncMock(), wait_for_selector=AsyncMock())
+
+    monkeypatch.setattr(pool._browsers, "open", open_browser)
+    session = Session({"tt_chain_token": "renewed"}, "ua", "146")
+    monkeypatch.setattr(identities, "session_of", AsyncMock(return_value=session))
+    return session
+
+
+async def test_four_healthy_profiles_warm_before_a_new_identity_and_five_probes(
+    pressure_pool: PressurePool, warm_session: Session
+) -> None:
     pool, now = pressure_pool
-    identity = add(pool, "shared")
+    pool.target = 5
+    anomalous = [
+        add(pool, f"old-{i}", warmed=False, listing_fails=6 + i, listing_refresh_at=now[0])
+        for i in range(5)
+    ]
+    healthy = [add(pool, f"healthy-{i}", warmed=False) for i in range(4)]
+
+    for identity in healthy:
+        assert pool._next() is identity
+        assert await pool._warm(identity)
+        now[0] += 90
+
+    created = pool._next()
+    assert created is not None and created.id not in pool.identities
+    assert await pool._warm(created)
+    pool.record_download(created.id, blocked=True, token=warm_session.token)
+    assert len(pool.identities) == pool.target * identities.MAX_FACTOR
+    assert pool.summary()["ready"] == 4
+    assert pool._next() is anomalous[0]
+
+
+@pytest.mark.parametrize("unconfirmed", ["neutral", "ok"])
+async def test_probe_is_single_use_and_only_listing_success_restores_health(
+    pressure_pool: PressurePool, warm_session: Session, unconfirmed: Literal["neutral", "ok"]
+) -> None:
+    pool, now = pressure_pool
+    probe = add(pool, "probe", listing_fails=identities.COUNTED_FAILS, listing_refresh_at=now[0])
+    healthy = add(pool, "healthy")
+    assert await pool._warm(probe)
+    assert probe.session is warm_session and probe.listing_fails == identities.COUNTED_FAILS
+    assert probe.listing_refresh_at is None
+    assert pool.available_for_crawl() == [healthy]
+    assert pool.take(for_listing=True, preferred_id=probe.id, preferred_ids={probe.id}) is healthy
+
+    assert await pool.take_for_download() is probe
+    pool.give_back(probe)  # 下载取链的归还不消耗列表复验
+    assert pool.available_for_crawl() == [probe]
+    assert pool.take(for_listing=True) is probe
+    with pytest.raises(Wait):
+        pool.take(for_listing=True)
+    snapshot = pool.snapshot()
+    assert snapshot["ready"] == 1
+    assert next(item for item in snapshot["items"] if item["id"] == probe.id)["state"] == "cooling"
+
+    pool.give_back(probe, unconfirmed)
+    assert probe.listing_fails == identities.COUNTED_FAILS
+    assert probe.listing_refresh_at == now[0] + pool._listing_hold
+    with pytest.raises(Wait) as held:
+        pool.take(for_listing=True)
+    assert held.value.code == "crawl_identity_hold"
+    assert pool.download_credentials(probe.id) == ("ua", "renewed")
+
+    now[0] += pool._listing_hold
+    assert await pool._warm(probe)
+    assert pool.take(for_listing=True) is probe
+    pool.give_back(probe, "empty_response")
+    assert probe.listing_fails == identities.COUNTED_FAILS + 1
+    assert probe.listing_refresh_at == now[0] + pool._listing_hold
+    assert pool.available_for_crawl() == []
+
+    now[0] += pool._listing_hold
+    assert await pool._warm(probe)
+    assert pool.take(for_listing=True) is probe
+    pool.give_back(probe, "listing_ok")
+    pool.give_back(healthy)
+    assert probe.listing_fails == 0 and probe.listing_refresh_at is None
+    assert pool.summary()["ready"] == 2 and pool.available_for_crawl() == [probe, healthy]
+
+
+async def test_runner_can_offer_the_only_probe_and_crawler_returns_it_after_an_error(
+    pressure_pool: PressurePool,
+    pressure_settings: Settings,
+    warm_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool, now = pressure_pool
+    probe = add(pool, "probe", listing_fails=identities.COUNTED_FAILS, listing_refresh_at=now[0])
+    assert await pool._warm(probe)
+    runner = Runner(
+        pool._scheduler,
+        {},
+        {CRAWL_CREATOR: 2},
+        available_identities=lambda: len(pool.available()),
+        available_crawl_identities=lambda: len(pool.available_for_crawl()),
+        settings=pressure_settings,
+        publish=AsyncMock(),
+    )
+    assert runner._ready_capacity(len(pool.available()))[CRAWL_CREATOR] == 1
+
+    @asynccontextmanager
+    async def open_crawl(
+        profile: Path, route: dict[str, Any], *, line: str
+    ) -> AsyncIterator[object]:
+        assert profile == pool.profile(probe)
+        yield object()
+
+    monkeypatch.setattr(pool._browsers, "open_crawl", open_crawl)
+    monkeypatch.setattr(crawl, "_read", AsyncMock(side_effect=Retry("列表读取中止")))
+    crawler = crawl.Crawler(pool, pool._scheduler, pool._browsers)
+    task = ClaimedTask(
+        "task", 1, CRAWL_CREATOR, "attempt", {"creator": {"handle": "a"}, "max_works": 5}
+    )
+    with pytest.raises(Retry, match="列表读取中止"):
+        await crawler(task)
+
+    assert probe.session is warm_session and not probe.busy
+    assert probe.listing_fails == identities.COUNTED_FAILS
+    assert probe.listing_refresh_at == now[0] + pool._listing_hold
+    assert runner._ready_capacity(len(pool.available()))[CRAWL_CREATOR] == 0
+
+
+@pytest.mark.parametrize(
+    ("evidence", "failures", "retires"),
+    [
+        ("none", 6, False),
+        ("self", 6, False),
+        ("stale_other", 6, False),
+        ("recent_other", 6, True),
+        ("none", 7, False),
+        ("recent_other", 7, True),
+    ],
+)
+async def test_listing_retirement_requires_a_recent_success_from_another_identity(
+    pressure_pool: PressurePool, warm_session: Session, evidence: str, failures: int, retires: bool
+) -> None:
+    pool, now = pressure_pool
+    affected, other = add(pool, "affected"), add(pool, "other")
+    if evidence in ("recent_other", "stale_other"):
+        assert pool.take(for_listing=True, preferred_id=other.id) is other
+        pool.give_back(other, "listing_ok")
+    if evidence in ("self", "recent_other"):
+        now[0] += 1
+        assert pool.take(for_listing=True, preferred_id=affected.id) is affected
+        pool.give_back(affected, "listing_ok")  # 该身份是最近成功者，仍可用前一个身份作对照
+    if evidence == "recent_other":
+        now[0] += 598  # 对照成功至今 599 秒
+    if evidence == "stale_other":
+        now[0] += 601
+    pool.record_download(other.id, blocked=False, succeeded=True, token="TOKEN-VALUE")
+
+    assert pool.take(for_listing=True, preferred_id=other.id) is other
+    affected.listing_fails = failures - 1
+    affected.listing_refresh_at = now[0]
+    assert await pool._warm(affected) and affected.session is warm_session
+    assert pool.take(for_listing=True) is affected
+    pool.give_back(affected, "empty_response")
+
+    assert affected.listing_fails == failures
+    assert (affected.id not in pool.identities) == retires
+    if retires:
+        assert affected.retire_reason == f"作品列表连续 {failures} 次空正文"
+        assert pool._dirty[affected.id]["listing_fails"] == failures
+    else:
+        assert affected.listing_refresh_at == now[0] + pool._listing_hold
+        assert affected.retired_at is None
+        assert pool.download_credentials(affected.id) == ("ua", "renewed")
+
+
+async def test_restore_rebuilds_listing_cooldown_even_for_a_previously_warmed_probe(
+    pressure_pool: PressurePool, pressure_settings: Settings, store: Mock, warm_session: Session
+) -> None:
+    pool, now = pressure_pool
+    affected = add(pool, "001122334455")
     for _ in range(identities.COUNTED_FAILS):
+        assert pool.take(for_listing=True) is affected
+        pool.give_back(affected, "empty_response")
+    now[0] += pool._listing_hold
+    assert await pool._warm(affected) and affected.session is warm_session
+    assert affected.listing_refresh_at is None
+    await pool.persist()
+    [record] = store.save.call_args.args[0]
+    assert record["listing_fails"] == identities.COUNTED_FAILS
+    assert {"session", "listing_refresh_at", "listing_probe"}.isdisjoint(record)
+    store.records.return_value = [record]
+
+    restarted = IdentityPool(pressure_settings, store, pool._scheduler, pool._browsers)
+    restarted.target, restarted.browser = 1, pool.browser
+    add(restarted, "healthy")
+    now[0] += 1
+    await restarted.restore()
+    restored = restarted.identities[affected.id]
+    assert restored.listing_fails == identities.COUNTED_FAILS and restored.session is None
+    assert restored.listing_refresh_at == now[0] + restarted._listing_hold
+    assert restarted._next() is None and restarted.summary()["ready"] == 1
+    now[0] += restarted._listing_hold
+    assert restarted._next() is restored
+
+
+async def test_empty_list_session_hold_keeps_download_and_respects_manual_refresh(
+    pressure_pool: PressurePool,
+) -> None:
+    pool, now = pressure_pool
+    pool.target = 1
+    identity = add(pool, "shared", fails=1)
+    for _ in range(identities.COUNTED_FAILS):
+        assert pool.take(for_listing=True) is identity
         pool.give_back(identity, "empty_response")
     assert identity.listing_refresh_at == 280
+    pool.record_download(identity.id, blocked=False, succeeded=True, token="TOKEN-VALUE")
+    assert identity.fails == 0 and identity.listing_fails == identities.COUNTED_FAILS
     assert identity.session is not None and identity in pool.available()
     assert pool.available_for_crawl() == []
     with pytest.raises(Wait) as blocked:
@@ -440,15 +685,18 @@ async def test_empty_list_session_hold_keeps_download_and_respects_manual_refres
     assert pool.download_credentials(identity.id) == ("ua", "TOKEN-VALUE")
     pool.refresh(identity)
     assert pool.download_credentials(identity.id) == ("ua", "TOKEN-VALUE")
+    add(pool, "held", warmed=False, cooldown_until=time.time() + 60)
     assert pool._next() is None
     now[0] = 280
     assert pool._next() is identity and pool.available_for_crawl() == []
+    pool.record_download(identity.id, blocked=True, token="TOKEN-VALUE")
+    assert pool.download_credentials(identity.id) is None
+    assert identity.listing_fails == identities.COUNTED_FAILS and identity.listing_refresh_at == 280
 
 
 async def test_pressure_warm_starts_remain_ninety_seconds_apart_despite_wakes(
-    pressure_pool,
-    monkeypatch,
-):
+    pressure_pool: PressurePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pool, now = pressure_pool
     stale = [add(pool, name, warmed=False) for name in ("first", "second", "third")]
     for identity in stale:
@@ -458,12 +706,14 @@ async def test_pressure_warm_starts_remain_ninety_seconds_apart_despite_wakes(
     release = AsyncMock()
     monkeypatch.setattr(pool._scheduler, "lease", grants)
     monkeypatch.setattr(pool._scheduler, "release", release)
-    starts = asyncio.Queue()
+    starts: asyncio.Queue[tuple[str, float]] = asyncio.Queue()
     finish_first = asyncio.Event()
 
     @asynccontextmanager
-    async def open_profile(profile, route, *, warming):
-        async def goto(*args, **kwargs):
+    async def open_profile(
+        profile: Path, route: dict[str, Any], *, warming: bool
+    ) -> AsyncIterator[SimpleNamespace]:
+        async def goto(*args: object, **kwargs: object) -> None:
             starts.put_nowait((profile.name, now[0]))
             if profile.name == "first":
                 await finish_first.wait()
@@ -476,11 +726,11 @@ async def test_pressure_warm_starts_remain_ninety_seconds_apart_despite_wakes(
         "session_of",
         AsyncMock(side_effect=lambda _: Session({"tt_chain_token": "new"}, "ua", "146")),
     )
-    pool.configure(3, 3)
+    pool.configure(1, 3)
     loop = asyncio.create_task(pool.run())
     try:
         assert await asyncio.wait_for(starts.get(), 1) == ("first", 100.0)
-        assert grants.await_args.kwargs["warm_bootstrap"] is True
+        assert grants.await_args is not None and grants.await_args.kwargs["warm_bootstrap"] is True
         pool.refresh(stale[1])
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(starts.get(), 0.03)
@@ -490,11 +740,12 @@ async def test_pressure_warm_starts_remain_ninety_seconds_apart_despite_wakes(
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(starts.get(), 0.03)
         grants.assert_awaited_once()
-        assert stale[0].listing_refresh_at is None and stale[0] in pool.available_for_crawl()
+        assert stale[0].listing_refresh_at is None and pool.available_for_crawl() == [stale[0]]
+        assert pool.summary()["ready"] == 0
         now[0] = 190
         pool.refresh(stale[1])
         assert await asyncio.wait_for(starts.get(), 1) == ("second", 190.0)
-        assert "warm_bootstrap" not in grants.await_args.kwargs
+        assert grants.await_args is not None and grants.await_args.kwargs["warm_bootstrap"] is False
     finally:
         loop.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -503,13 +754,14 @@ async def test_pressure_warm_starts_remain_ninety_seconds_apart_despite_wakes(
 
 
 async def test_scheduler_warm_wait_gates_wakes_and_releases_the_identity(
-    pressure_pool, monkeypatch
-):
+    pressure_pool: PressurePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pool, now = pressure_pool
     identity = add(pool, "shared", warmed=False, busy=True)
     pool._warming[identity.id] = identity
     wait = Wait(180, "冷却期间等线路", code="warm_empty_wait")
-    monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(side_effect=wait))
+    lease = AsyncMock(side_effect=wait)
+    monkeypatch.setattr(pool._scheduler, "lease", lease)
     await pool._attempt(identity)
     assert not identity.busy and pool._warming == {} and identity.warm_retry_at == 0
     pool.configure(3, 3)
@@ -518,20 +770,22 @@ async def test_scheduler_warm_wait_gates_wakes_and_releases_the_identity(
         now[0] = 279.9
         pool.refresh(identity)
         await asyncio.sleep(0.03)
-        pool._scheduler.lease.assert_awaited_once()
+        lease.assert_awaited_once()
     finally:
         loop.cancel()
         with pytest.raises(asyncio.CancelledError):
             await loop
 
 
-async def test_profile_protection_keeps_retired_directories_across_restore(pressure_pool):
+async def test_profile_protection_keeps_retired_directories_across_restore(
+    pressure_pool: PressurePool, store: Mock
+) -> None:
     pool, _ = pressure_pool
     identity = add(pool, "001122334455")
     pool.retire(identity, "策略测试")
     await pool.persist()
-    [retired] = list(pool._store.save.call_args.args[0])
-    pool._store.records.return_value = [retired]
+    [retired] = list(store.save.call_args.args[0])
+    store.records.return_value = [retired]
     await pool.restore()
     assert identity.id not in pool.identities
     assert pool.profile(identity).is_dir()

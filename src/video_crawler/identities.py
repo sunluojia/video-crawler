@@ -10,12 +10,12 @@ import logging
 import re
 import shutil
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from patchright.async_api import Error as BrowserError
@@ -43,13 +43,15 @@ DOWNLOAD_IDENTITY_WAIT = 60
 COUNTED_FAILS = 3
 """连续失败到这个数就不计入可用身份，后台先补一个新的。"""
 MAX_FACTOR = 2
-"""身份最多保留目标的两倍：不计入的还占着位置，到第 6 次失败退休后再补。"""
+"""新身份最多补到目标的两倍，处于冷却的身份仍占位置。"""
 RETIRE_FAILS = 6
+LISTING_OK_WINDOW = 10 * 60
 COOLDOWN, MAX_COOLDOWN = 60, 30 * 60
 RECENT = 3600
 """账号池页面的比率按最近一小时算。"""
 IDENTITY_ID = re.compile(r"[0-9a-f]{12}")
 type DownloadCredentials = tuple[str, str]  # User-Agent, tt_chain_token
+type IdentityRecord = dict[str, str | int | float | None]
 
 
 @dataclass
@@ -67,18 +69,25 @@ class Identity:
     busy: bool = False
     warm_retry_at: float = 0
     listing_fails: int = 0
-    """当前浏览器会话中以空正文结束的采集次数。重启后会重新预热，所以只记在内存。"""
+    """连续空正文次数，拿到真实作品列表后清零。"""
     listing_refresh_at: float | None = None
-    """需要刷新列表会话时的单调时钟截止。有效下载凭据仍可使用。"""
+    """列表冷却的单调时钟截止。高失败身份预热成功后清掉截止，等待一次复验。"""
+    listing_probe: bool = False
+    """本次借用用于列表复验。"""
+
+    @property
+    def listing_healthy(self) -> bool:
+        return self.listing_fails < COUNTED_FAILS
 
     @property
     def consecutive_failures(self) -> int:
         return max(self.fails, self.listing_fails)
 
-    def record(self) -> dict:
+    def record(self) -> IdentityRecord:
         return {
             "id": self.id,
             "fails": self.fails,
+            "listing_fails": self.listing_fails,
             "cooldown_until": self.cooldown_until,
             "last_used_at": self.last_used_at,
             "warmed_at": self.warmed_at,
@@ -99,7 +108,11 @@ class IdentityPool:
         self._store, self._scheduler, self._browsers = store, scheduler, browsers
         self._keep_profile_dirs = settings.preserve_profiles
         self._crawl_policy = settings.crawl_policy_enabled
-        self._listing_hold = settings.crawl_empty_session_hold_seconds if self._crawl_policy else 0
+        self._listing_hold = (
+            settings.crawl_empty_session_hold_seconds if self._crawl_policy else COOLDOWN
+        )
+        self._listing_ok_at: OrderedDict[str, float] = OrderedDict()
+        """最近两个成功身份，足以判断是否有另一个身份近期拿到了列表。"""
         self._warm_recovery = settings.crawl_warm_recovery_min_seconds if self._crawl_policy else 0
         self._last_warm_started: float | None = None
         self._warm_wait_until = self._warm_pressure_until = 0.0
@@ -119,13 +132,15 @@ class IdentityPool:
         self._recent: deque[tuple[float, str, bool]] = deque()
         self._short_since: float | None = None
         """可用身份从什么时候开始少于目标，每次心跳取快照时更新。"""
-        self._dirty: dict[str, dict] = {}
+        self._dirty: dict[str, IdentityRecord] = {}
         self._retired: deque[Identity] = deque(maxlen=RETIRED_SHOWN)
 
     async def restore(self) -> None:
         """加载本机元数据并重新预热已有的 Chrome 资料目录。"""
+        records = await asyncio.to_thread(self._store.records)
+        listing_refresh_at = time.monotonic() + self._listing_hold
         known = set()
-        for record in await asyncio.to_thread(self._store.records):
+        for record in records:
             if not IDENTITY_ID.fullmatch(record["id"]):
                 continue
             identity = Identity(**record)
@@ -134,6 +149,8 @@ class IdentityPool:
                 self.identities.pop(identity.id, None)
                 self._retired.append(identity)
                 continue
+            if not identity.listing_healthy:
+                identity.listing_refresh_at = listing_refresh_at
             self.identities[identity.id] = identity
         for identity in list(self.identities.values()):
             if not self.profile(identity).is_dir():
@@ -169,8 +186,8 @@ class IdentityPool:
     def profile(self, identity: Identity) -> Path:
         return self._root / identity.id
 
-    def summary(self) -> dict:
-        """可用：有没过期的 token、不在冷却，正在用的也算。"""
+    def summary(self) -> dict[str, int]:
+        """采集可用数含正在使用的健康身份。"""
         now = time.time()
         states = Counter(self._state(identity, now) for identity in self.identities.values())
         return {
@@ -182,7 +199,7 @@ class IdentityPool:
             "total": len(self.identities),
         }
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> dict[str, Any]:
         """随心跳报给调度中心，供账号池页面显示；不含 Cookie 和 token。见爬取方案第 6.3 节。"""
         now = time.time()
         while self._recent and self._recent[0][0] < now - RECENT:
@@ -197,7 +214,9 @@ class IdentityPool:
             identity for key, identity in self._warming.items() if key not in self.identities
         )
         shown += [
-            item for item in reversed(self._retired) if item.retired_at >= now - RETIRED_SINCE
+            item
+            for item in reversed(self._retired)
+            if item.retired_at is not None and item.retired_at >= now - RETIRED_SINCE
         ]
         return {
             **summary,
@@ -220,19 +239,18 @@ class IdentityPool:
             return "retired"
         if identity.id in self._warming:
             return "warming"
-        if identity.busy:
-            return "in_use"
-        if identity.cooldown_until > now:
+        if not identity.listing_healthy or identity.cooldown_until > now:
             return "cooling"
-        return "ready" if identity.fresh(now) else "stale"
+        if not self._usable_session(identity, now):
+            return "stale"
+        return "in_use" if identity.busy else "ready"
 
-    def _item(self, identity: Identity, now: float) -> dict:
+    def _item(self, identity: Identity, now: float) -> IdentityRecord:
         record = identity.record()
         return {
             **record,
             **{key: record[key] or None for key in ("cooldown_until", "last_used_at", "warmed_at")},
             "fails": identity.consecutive_failures,
-            "listing_fails": identity.listing_fails,
             "state": self._state(identity, now),
             "token_expires_at": identity.warmed_at + TOKEN_TTL if identity.fresh(now) else None,
         }
@@ -255,7 +273,9 @@ class IdentityPool:
         ]
 
     def available_for_crawl(self) -> list[Identity]:
-        return [identity for identity in self.available() if identity.listing_refresh_at is None]
+        """可领采集的空闲身份，健康身份用尽时才返回待复验身份。"""
+        ready = [identity for identity in self.available() if identity.listing_refresh_at is None]
+        return [identity for identity in ready if identity.listing_healthy] or ready
 
     def take(
         self,
@@ -265,13 +285,11 @@ class IdentityPool:
         for_listing: bool = False,
     ) -> Identity:
         """优先用指定的空闲身份（含同线路热上下文身份），其次按连续失败次数和上次使用时间排序。"""
-        ready = self.available()
+        ready = self.available_for_crawl() if for_listing else self.available()
         if not ready:
-            raise Wait(10, "没有可用身份")
-        if for_listing:
-            ready = [identity for identity in ready if identity.listing_refresh_at is None]
-            if not ready:
+            if for_listing and self.available():
                 raise crawl_identity_hold()
+            raise Wait(10, "没有可用身份")
         identity = min(
             ready,
             key=lambda item: (
@@ -282,6 +300,7 @@ class IdentityPool:
             ),
         )
         identity.busy = True
+        identity.listing_probe = for_listing and not identity.listing_healthy
         return identity
 
     async def take_for_download(self) -> Identity:
@@ -317,26 +336,43 @@ class IdentityPool:
         """归还身份，并根据下载或作品列表的结果更新对应的失败计数。"""
         now = time.time()
         identity.busy, identity.last_used_at = False, now
+        probe, identity.listing_probe = identity.listing_probe, False
         self._available_changed.set()
         if result == "blocked":
             self._block(identity, now)
-        elif identity.cooldown_until <= now:
-            if result in ("ok", "listing_ok"):
-                identity.fails = 0
-                if result == "listing_ok":
-                    identity.listing_fails = 0
-                    identity.listing_refresh_at = None
-            elif result == "empty_response":
-                identity.listing_fails += 1
-                if identity.listing_fails >= COUNTED_FAILS:
-                    self._browsers.invalidate(self.profile(identity))
-                    if self._listing_hold:
-                        identity.listing_refresh_at = time.monotonic() + self._listing_hold
-                        self._wake.set()
-                    else:
-                        identity.cooldown_until = now + COOLDOWN
-                        identity.session = None
-        self._save_use(identity, now)
+        elif result in ("ok", "listing_ok") and identity.cooldown_until <= now:
+            identity.fails = 0
+
+        if result == "listing_ok":
+            identity.listing_fails, identity.listing_refresh_at = 0, None
+            self._listing_ok_at[identity.id] = time.monotonic()
+            self._listing_ok_at.move_to_end(identity.id)
+            if len(self._listing_ok_at) > 2:
+                self._listing_ok_at.popitem(last=False)
+        elif result == "empty_response" or probe:
+            self._listing_failed(identity, empty=result == "empty_response")
+        if identity.retired_at is None:
+            self._save_use(identity, now)
+
+    def _listing_failed(self, identity: Identity, *, empty: bool) -> None:
+        if empty:
+            identity.listing_fails += 1
+        if identity.listing_healthy:
+            return
+        self._browsers.invalidate(self.profile(identity))
+        now = time.monotonic()
+        if (
+            empty
+            and identity.listing_fails >= RETIRE_FAILS
+            and any(
+                key != identity.id and now - ok_at <= LISTING_OK_WINDOW
+                for key, ok_at in self._listing_ok_at.items()
+            )
+        ):
+            self.retire(identity, f"作品列表连续 {identity.listing_fails} 次空正文")
+            return
+        identity.listing_refresh_at = now + self._listing_hold
+        self._wake.set()
 
     def record_download(
         self, identity_id: str, *, blocked: bool, succeeded: bool = False, token: str | None = None
@@ -386,7 +422,7 @@ class IdentityPool:
     def refresh(self, identity: Identity) -> None:
         """账号池页面要求立即刷新：当作过期，后台循环下一个就预热它。"""
         self._browsers.invalidate(self.profile(identity))
-        if identity.listing_refresh_at is None:
+        if identity.listing_healthy:
             identity.warmed_at = 0
         identity.warm_retry_at = 0
         self._wake.set()
@@ -449,7 +485,7 @@ class IdentityPool:
             self._warming.clear()
 
     async def _attempt(self, identity: Identity) -> None:
-        retry_delay = CHECK_EVERY
+        retry_delay: float = CHECK_EVERY
         retry_profile = True
         profile = self.profile(identity)
         created_here = False
@@ -497,12 +533,11 @@ class IdentityPool:
         now, monotonic_now = time.time(), time.monotonic()
 
         def ready(identity: Identity) -> bool:
-            return identity.listing_refresh_at is None and self._usable_session(identity, now)
+            return identity.consecutive_failures < COUNTED_FAILS and self._usable_session(
+                identity, now
+            )
 
-        available = sum(
-            identity.fails < COUNTED_FAILS and ready(identity)
-            for identity in self.identities.values()
-        )
+        available = sum(ready(identity) for identity in self.identities.values())
         candidates = [
             identity
             for identity in self.identities.values()
@@ -521,33 +556,32 @@ class IdentityPool:
                     if identity.listing_refresh_at is not None
                     or not identity.fresh(now, REFRESH_AFTER)
                 ),
-                key=lambda identity: (identity.listing_refresh_at is None, identity.warmed_at),
+                key=lambda identity: (not identity.listing_healthy, identity.warmed_at),
                 default=None,
             )
         # 正在刷新但仍有有效会话的身份已计在 available 里。
         pending = sum(
-            identity.fails < COUNTED_FAILS and not ready(identity)
+            identity.consecutive_failures < COUNTED_FAILS and not ready(identity)
             for identity in self._warming.values()
         )
         if available + pending >= self.target:
             return None
         stale = min(
-            (identity for identity in candidates if not ready(identity)),
+            (
+                identity
+                for identity in candidates
+                if identity.listing_refresh_at is not None
+                or not self._usable_session(identity, now)
+            ),
             key=lambda identity: (
-                identity.listing_refresh_at is None,
-                identity.fails,
+                identity.consecutive_failures,
+                identity.warm_retry_at,
                 identity.warmed_at,
             ),
             default=None,
         )
-        if stale is not None and stale.fails < COUNTED_FAILS:
+        if stale is not None and stale.consecutive_failures < COUNTED_FAILS:
             return stale
-        if self.identities and self._under_pressure(monotonic_now):
-            return stale or min(
-                (identity for identity in candidates if not identity.fresh(now, REFRESH_AFTER)),
-                key=lambda identity: identity.warmed_at,
-                default=None,
-            )
         pending_new = sum(key not in self.identities for key in self._warming)
         if len(self.identities) + pending_new < self.target * MAX_FACTOR:
             return Identity(uuid4().hex[:12])
@@ -555,14 +589,12 @@ class IdentityPool:
 
     async def _warm(self, identity: Identity) -> bool:
         """预热：打开首页等页面数据出现，拿到 tt_chain_token 才算成功。新建的成功后才加入身份池。"""
-        options = {}
         session_now = time.time()
-        if self._crawl_policy and not any(
+        bootstrap = self._crawl_policy and not any(
             item.listing_refresh_at is None and self._usable_session(item, session_now)
             for item in self.identities.values()
-        ):
-            options["warm_bootstrap"] = True
-        lease = await self._scheduler.lease(CRAWL, avoid=self._avoid, **options)
+        )
+        lease = await self._scheduler.lease(CRAWL, avoid=self._avoid, warm_bootstrap=bootstrap)
         session, detail = None, "预热没拿到 tt_chain_token"
         started = skipped = False
         try:
@@ -595,7 +627,7 @@ class IdentityPool:
             await self._scheduler.release(
                 lease, "normal" if ok or skipped else "suspect", None if ok or skipped else detail
             )
-        if not ok:
+        if session is None or not ok:
             self._avoid = [lease.line]
             log.info("身份 %s %s", identity.id, detail)
             return False
@@ -603,8 +635,7 @@ class IdentityPool:
         log.info("身份 %s 预热好了", identity.id)
         self.browser = identity.browser = session.browser
         self.refreshed(identity, session)
-        if not self._crawl_policy or identity.session is session:
-            identity.listing_fails = 0
+        if identity.session is session:
             identity.listing_refresh_at = None
         self._dirty[identity.id] = identity.record()
         self.identities[identity.id] = identity

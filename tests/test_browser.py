@@ -509,9 +509,16 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
     with pytest.raises(Wait) as held:
         pool.take(for_listing=True)
     assert held.value.code == "crawl_identity_hold"
-    assert pool._next() is None
+    replacement = pool._next()
+    assert replacement is not None and replacement.id != identity.id
 
     now += settings.crawl_empty_session_hold_seconds
+    replacement.browser, replacement.warmed_at, replacement.session = (
+        "146",
+        time.time(),
+        original_session,
+    )
+    pool.identities[replacement.id] = replacement
     assert pool._next() is identity
     renewed = Session({"tt_chain_token": "renewed", "msToken": "renewed-ms"}, "ua", "146")
     session_of = AsyncMock(return_value=renewed)
@@ -522,8 +529,10 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
         tiktok.HOME, wait_until="domcontentloaded", timeout=identities.WARM_TIMEOUT
     )
     assert not warm_page.routes and warm_page.context.closed.is_set()
-    assert identity.session is renewed and identity.listing_fails == 0
-    assert identity.listing_refresh_at is None and pool.available_for_crawl() == [identity]
+    assert identity.session is renewed and identity.listing_fails == identities.COUNTED_FAILS
+    assert identity.listing_refresh_at is None and pool.available_for_crawl() == [replacement]
+    pool.identities.pop(replacement.id)
+    assert pool.available_for_crawl() == [identity]
 
     async with manager.open_crawl(existing_profile, PROXY, line="line") as rebuilt:
         assert rebuilt.context is runtime.contexts[2]

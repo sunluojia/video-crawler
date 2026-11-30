@@ -251,3 +251,27 @@ def test_protected_retirement_keeps_a_device_archive_outside_the_recent_window()
             "recent": json.dumps(recent),
         },
     )
+
+
+async def test_video_ready_reports_size_and_digest_without_the_file():
+    settings = Settings(instance_id="crawler-test", service_token="t" * 16)
+    scheduler = Scheduler(settings)
+    task = ClaimedTask(task_id="task-1", run=2, kind="download_video", attempt_id="a-1", body={})
+    received = []
+
+    def route(request):
+        received.append(request)
+        return httpx.Response(204)
+
+    await scheduler._http.aclose()
+    scheduler._http = httpx.AsyncClient(
+        base_url=settings.scheduler_url, transport=httpx.MockTransport(route)
+    )
+
+    assert await scheduler.video_ready(task, 11, "a" * 64) == 204
+    await scheduler._http.aclose()
+    [request] = received
+    assert request.url.path == "/api/download-tasks/task-1/runs/2/video-ready"
+    assert json.loads(request.content) == {"size": 11, "sha256": "a" * 64}
+    assert request.headers["X-Attempt-ID"] == "a-1"
+    assert request.headers["X-Executor-ID"] == "crawler-test"

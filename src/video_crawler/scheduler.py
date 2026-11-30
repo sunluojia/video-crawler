@@ -173,6 +173,19 @@ class Scheduler:
             )
         return response.status_code
 
+    async def video_ready(self, task: ClaimedTask, size: int, sha256: str) -> int:
+        """视频已放进与分析服务共用的素材目录，只报告大小和 SHA-256；状态码含义与上传相同。"""
+        response = await self._http.post(
+            f"/api/download-tasks/{task.task_id}/runs/{task.run}/video-ready",
+            json={"size": size, "sha256": sha256},
+            headers={
+                "X-Attempt-ID": task.attempt_id,
+                "X-Executor-ID": self.instance,
+                "X-Executor-Session-ID": str(self.session_id),
+            },
+        )
+        return response.status_code
+
     async def register(
         self, url: str, version: str, identities: dict, task_attempts: Collection[str] = ()
     ) -> dict:

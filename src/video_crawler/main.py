@@ -20,6 +20,7 @@ from video_crawler.browser import Browsers
 from video_crawler.crawl import Crawler
 from video_crawler.download import Downloader
 from video_crawler.identities import IdentityPool
+from video_crawler.materials import SharedMaterials
 from video_crawler.preextract import Preextractor, upload_metrics
 from video_crawler.runner import CRAWL_CREATOR, DOWNLOAD_VIDEO, Runner
 from video_crawler.scheduler import Scheduler
@@ -98,6 +99,10 @@ async def publish_event(broker: RedisBroker, item: dict) -> None:
 
 async def _serve(settings: Settings, redis: Redis) -> None:
     preextractor = Preextractor(settings) if settings.preextract_media else None
+    materials = None
+    if settings.material_dir:
+        max_age = settings.material_max_age_hours * 3600
+        materials = SharedMaterials(settings.material_dir, settings.material_max_waiting, max_age)
     store = IdentityStore(redis, settings.instance_id, keep_profile_dirs=settings.preserve_profiles)
     scheduler = Scheduler(settings)
     browsers = Browsers(
@@ -131,6 +136,8 @@ async def _serve(settings: Settings, redis: Redis) -> None:
         range_parts=settings.download_range_parts,
         range_min_bytes=settings.download_range_min_bytes,
         preextractor=preextractor,
+        materials=materials,
+        min_free=int(settings.min_free_disk_gb * 1024**3),
     )
     broker = RedisBroker(client=redis)
     broker.declare_queue(EVENTS)

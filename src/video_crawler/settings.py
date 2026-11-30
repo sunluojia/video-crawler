@@ -31,6 +31,16 @@ class Settings(BaseSettings):
     """调度中心访问本程序的地址，默认 http://<host>:<port>。"""
     data_dir: Path = Path("data")
     """下载中的本地文件。"""
+    min_free_disk_gb: float = Field(default=10, ge=0)
+    """下载目录所在磁盘的剩余空间低于这个值就暂停下载。"""
+    material_dir: Path | None = None
+    """与分析服务同机部署时共用的素材目录，与分析服务的 VA_MATERIAL_DIR 是同一个目录。
+    设置后下载好的视频（或预抽取包）放进这里，只向调度中心报告大小和 SHA-256，不上传文件。
+    须与 data_dir 在同一个挂载点上，放进去时才只是改名。"""
+    material_max_waiting: int = Field(default=100, gt=0)
+    """共用素材目录里待分析的文件达到这个数就暂停下载，等分析服务取走一些。"""
+    material_max_age_hours: float = Field(default=48, gt=0)
+    """共用素材目录里超过这么久没人取走的文件会被删掉；真用到时调度中心会自动重新下载。"""
     profile_root: Path = Path("profiles")
     """身份的浏览器资料目录。里面有 Cookie，按密码对待，不进仓库。"""
     crawl_policy_enabled: bool = False

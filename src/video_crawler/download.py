@@ -28,6 +28,7 @@ from video_crawler.browser import Browsers, Session, page_data, session_of
 from video_crawler.crawl import retry_after_seconds
 from video_crawler.errors import Gone, Retry, Wait
 from video_crawler.identities import DownloadCredentials, Identity, IdentityPool
+from video_crawler.materials import SharedMaterials
 from video_crawler.preextract import Bundle, Preextractor, upload_metrics
 from video_crawler.routes import proxy_reachable, proxy_url
 from video_crawler.scheduler import CRAWL, DOWNLOAD, ClaimedTask, Lease, Scheduler
@@ -167,9 +168,12 @@ class Downloader:
         range_parts: int = RANGE_PARTS,
         range_min_bytes: int = RANGE_MIN_BYTES,
         preextractor: Preextractor | None = None,
+        materials: SharedMaterials | None = None,
+        min_free: int = MIN_FREE,
     ) -> None:
         self._pool, self._scheduler, self._browsers = pool, scheduler, browsers
         self._folder, self._preextractor = folder, preextractor
+        self._materials, self._min_free = materials, min_free
         self._media = media_cache or tiktok.MediaCache()
         self._max_video_height = max_video_height
         self._slow_bytes, self._slow_window = slow_bytes, slow_window
@@ -193,9 +197,12 @@ class Downloader:
         return bool(cached and self._pool.download_credentials(cached.identity_id))
 
     async def __call__(self, task: ClaimedTask) -> None:
-        """一次尝试；成功时视频已经上传，不另发事件。"""
-        if shutil.disk_usage(self._folder).free < MIN_FREE:
+        """一次尝试；成功时视频已经交给调度中心，不另发事件。"""
+        if shutil.disk_usage(self._folder).free < self._min_free:
             raise Wait(60, "磁盘空间不足", DOWNLOAD)
+        materials = self._materials
+        if materials and await asyncio.to_thread(materials.waiting) >= materials.max_waiting:
+            raise Wait(60, "待分析的视频太多，等分析服务取走一些", DOWNLOAD)
         path = self._folder / f"{task.task_id}-{task.run}-{task.attempt_id}.mp4"
         progress = DownloadProgress(task.task_id, task.body["work"]["work_id"])
         self._active[task.attempt_id] = progress
@@ -263,7 +270,7 @@ class Downloader:
         started = time.monotonic()
         status = None
         try:
-            status = await self._scheduler.upload(task, path, sha256)
+            status = await self._deliver(task, path, sha256)
         except httpx.HTTPError as error:
             raise Wait(30, f"上传时调度中心连不上：{error}") from error
         finally:
@@ -281,6 +288,17 @@ class Downloader:
             raise Retry("上传后调度中心核对不上大小或 SHA-256")
         if status not in (204, 404, 409):  # 404、409：任务取消或已有新轮次，文件不要了
             raise Wait(30, f"上传返回 {status}", DOWNLOAD)
+
+    async def _deliver(self, task: ClaimedTask, path: Path, sha256: str) -> int:
+        """上传给调度中心；与分析服务同机时放进共用素材目录，只报告大小和 SHA-256。
+
+        报告失败或调度中心不要了时文件留在目录里：同一内容可能已被别的认领登记，过期后自动清理。
+        """
+        if self._materials is None:
+            return await self._scheduler.upload(task, path, sha256)
+        size = path.stat().st_size
+        await asyncio.to_thread(self._materials.place, path, sha256)
+        return await self._scheduler.video_ready(task, size, sha256)
 
     async def _prepare(self, task: ClaimedTask) -> tuple[list[str], DownloadCredentials, str]:
         identity = await self._pool.take_for_download()

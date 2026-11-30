@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 from errno import ENOSPC
@@ -16,6 +17,7 @@ from video_crawler import download, tiktok
 from video_crawler.browser import Session
 from video_crawler.errors import Gone, Retry, Wait
 from video_crawler.identities import Identity, IdentityPool
+from video_crawler.materials import SharedMaterials
 from video_crawler.preextract import Bundle
 from video_crawler.runner import DOWNLOAD_VIDEO, Runner
 from video_crawler.scheduler import CRAWL, DOWNLOAD, ClaimedTask, Lease
@@ -669,3 +671,53 @@ async def test_preextract_upload_and_cancellation_clean_up(attempt, monkeypatch,
         await attempt.run(attempt.task)
         attempt.scheduler.upload.assert_awaited_once()
     assert not list(raw_dir.iterdir())
+
+
+async def test_shared_directory_receives_the_video_instead_of_an_upload(
+    attempt, monkeypatch, tmp_path
+):
+    """与分析服务同机：视频放进共用素材目录，只向调度中心报告大小和 SHA-256。"""
+    transfer = download.transfer
+
+    async def save(client, url, path, progress, **options):
+        digest = await transfer(client, url, path, progress, **options)
+        path.write_bytes(b"video bytes")
+        return digest
+
+    monkeypatch.setattr(download, "transfer", save)
+    shared = SharedMaterials(tmp_path / "materials", max_waiting=10, max_age_seconds=3600)
+    attempt.run._materials = shared
+    attempt.scheduler.video_ready = AsyncMock(return_value=204)
+
+    await attempt.run(attempt.task)
+
+    attempt.scheduler.upload.assert_not_awaited()
+    attempt.scheduler.video_ready.assert_awaited_once_with(attempt.task, 11, "digest")
+    assert (shared.root / "digest").read_bytes() == b"video bytes"
+    assert [path.name for path in shared.root.iterdir()] == ["digest"]
+
+
+async def test_downloads_pause_while_too_many_videos_wait_for_analysis(attempt, tmp_path):
+    shared = SharedMaterials(tmp_path / "materials", max_waiting=2, max_age_seconds=3600)
+    shared.root.mkdir()
+    for name in ("a", "b"):
+        (shared.root / name).write_bytes(b"video")
+    attempt.run._materials = shared
+
+    with pytest.raises(Wait, match="待分析的视频太多") as waiting:
+        await attempt.run(attempt.task)
+
+    assert (waiting.value.use, waiting.value.seconds) == (DOWNLOAD, 60)
+    attempt.scheduler.lease.assert_not_awaited()
+
+
+def test_videos_nobody_took_in_time_are_removed(tmp_path):
+    shared = SharedMaterials(tmp_path, max_waiting=10, max_age_seconds=3600)
+    stale, fresh, moving = tmp_path / "stale", tmp_path / "fresh", tmp_path / ".x.moving"
+    for path in (stale, fresh, moving):
+        path.write_bytes(b"video")
+    old = time.time() - 7200
+    os.utime(stale, (old, old))
+
+    assert shared.waiting() == 1
+    assert sorted(path.name for path in tmp_path.iterdir()) == [".x.moving", "fresh"]

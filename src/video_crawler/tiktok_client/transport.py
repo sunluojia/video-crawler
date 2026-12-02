@@ -24,6 +24,21 @@ class CrawlWait(Wait):
         self.outcome: Literal["throttled", "auth_failed"] = outcome
 
 
+class ListingFailure(Retry):
+    def __init__(
+        self,
+        reason: str,
+        line: str | None = None,
+        result: Literal["empty_response", "read_failed"] = "read_failed",
+    ) -> None:
+        super().__init__(reason, line)
+        self.result = result
+
+
+class BrowserFallbackNeeded(Retry):
+    """The signed listing still failed after a retry."""
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     status: int

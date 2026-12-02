@@ -9,7 +9,7 @@ from patchright._impl._errors import TargetClosedError
 from patchright.async_api import Error as BrowserError
 from pydantic import ValidationError
 
-from video_crawler import browser, crawl, identities, tiktok
+from video_crawler import browser, crawl, identities, tiktok, tiktok_client
 from video_crawler.browser import Browsers, Session
 from video_crawler.errors import Wait
 from video_crawler.identities import Identity, IdentityPool
@@ -486,24 +486,37 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
         "attempt",
         {
             "creator": {"handle": "test"},
+            "cutoff": "2026-12-02T00:00:00+00:00",
             "max_works": 5,
         },
     )
-
-    async def empty_listing(page, body, line, *args, **kwargs):
-        assert page.routes
-        raise crawl.ListingFailure("empty", line, "empty_response")
-
-    monkeypatch.setattr(crawl, "_read", empty_listing)
+    profile = tiktok_client.CreatorProfile(
+        unique_id="test",
+        nickname="Test",
+        sec_uid="sec-test",
+        user_id="100",
+        signature=None,
+        private=False,
+        follower_count=10,
+        heart_count=20,
+        video_count=5,
+        status_code=0,
+    )
+    monkeypatch.setattr(
+        tiktok_client.ProfileClient, "fetch", AsyncMock(return_value=profile)
+    )
+    monkeypatch.setattr(
+        tiktok_client.CreatorListingClient,
+        "fetch_items",
+        AsyncMock(side_effect=crawl.ListingFailure("empty", "line", "empty_response")),
+    )
     crawler = crawl.Crawler(pool, scheduler, manager)
     for _ in range(identities.COUNTED_FAILS):
         with pytest.raises(crawl.ListingFailure):
             await crawler(creator)
         assert scheduler.release.await_args.kwargs["listing_result"] == "empty_response"
 
-    [first] = runtime.contexts
-    await asyncio.wait_for(runtime.forwarders[0].wait(), 1)
-    assert first.closed.is_set()
+    assert runtime.contexts == []
     assert identity.session is original_session
     assert pool.download_credentials(identity.id) == ("ua", "original")
     with pytest.raises(Wait) as held:
@@ -535,7 +548,7 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
     assert pool.available_for_crawl() == [identity]
 
     async with manager.open_crawl(existing_profile, PROXY, line="line") as rebuilt:
-        assert rebuilt.context is runtime.contexts[2]
+        assert rebuilt.context is runtime.contexts[1]
 
 
 def test_browser_settings_read_env_and_reject_blocking_core_resources(monkeypatch):
@@ -564,7 +577,7 @@ def test_warm_recovery_interval_compatibility_alias(monkeypatch):
     assert Settings(_env_file=None, service_token="test").crawl_warm_recovery_min_seconds == 175
 
 
-async def test_crawler_prefers_identity_with_hot_context_for_leased_line(
+async def test_routine_http_crawl_does_not_launch_chrome(
     make_browser, tmp_path, monkeypatch
 ):
     manager, runtime = await make_browser(limit=6)
@@ -574,34 +587,41 @@ async def test_crawler_prefers_identity_with_hot_context_for_leased_line(
     pool = IdentityPool(settings, store, scheduler, manager)
     pool.browser = "146"
     now = time.time()
-    cold = Identity("111111111111", browser="146", warmed_at=now, last_used_at=now - 100)
-    warm = Identity("222222222222", browser="146", warmed_at=now, last_used_at=now - 10)
-    cold.session = Session({"tt_chain_token": "tok-cold"}, "UA", "146")
-    warm.session = Session({"tt_chain_token": "tok-warm"}, "UA", "146")
-    pool.identities[cold.id] = cold
-    pool.identities[warm.id] = warm
+    identity = Identity("111111111111", browser="146", warmed_at=now, last_used_at=now - 10)
+    identity.session = Session({"tt_chain_token": "tok-1"}, "UA", "146")
+    pool.identities[identity.id] = identity
 
-    # 先让 warm 在 line-a 上建立一个热上下文；即使 cold 更久未用，也应优先复用 warm。
-    async with manager.open_crawl(pool.profile(warm), PROXY, line="line-a"):
-        pass
-    assert manager.hot_profiles_for(PROXY, line="line-a") == {pool.profile(warm).resolve()}
-
-    lease = Lease("l1", "line-a", PROXY)
-    scheduler.lease.return_value = lease
-    monkeypatch.setattr(crawl, "session_of", AsyncMock(return_value=warm.session))
+    scheduler.lease.return_value = Lease("l1", "line-a", PROXY)
+    profile = tiktok_client.CreatorProfile(
+        unique_id="alice",
+        nickname="Alice",
+        sec_uid="sec-alice",
+        user_id="1",
+        signature=None,
+        private=False,
+        follower_count=100,
+        heart_count=200,
+        video_count=1,
+        status_code=0,
+    )
     monkeypatch.setattr(
-        crawl,
-        "_read",
-        AsyncMock(return_value={"conclusion": "ok", "works": [], "profile": {}}),
+        tiktok_client.ProfileClient, "fetch", AsyncMock(return_value=profile)
+    )
+    monkeypatch.setattr(
+        tiktok_client.CreatorListingClient, "fetch_items", AsyncMock(return_value=[])
     )
     crawler = crawl.Crawler(pool, scheduler, manager)
     task = ClaimedTask(
         "t1",
-        "crawl_creator",
         1,
+        "crawl_creator",
         "a1",
-        {"creator": {"handle": "alice"}, "max_works": 5},
+        {
+            "creator": {"handle": "alice"},
+            "cutoff": "2026-12-02T00:00:00+00:00",
+            "max_works": 5,
+        },
     )
-    await crawler(task)
-    assert runtime.chromium.launch_persistent_context.await_count == 1
-    assert crawl._read.await_args.kwargs["identity_id"] == warm.id
+    result = await crawler(task)
+    assert result["conclusion"] == "ok"
+    assert runtime.chromium.launch_persistent_context.await_count == 0

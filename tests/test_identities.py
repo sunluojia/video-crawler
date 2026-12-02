@@ -564,15 +564,9 @@ async def test_runner_can_offer_the_only_probe_and_crawler_returns_it_after_an_e
     )
     assert runner._ready_capacity(len(pool.available()))[CRAWL_CREATOR] == 1
 
-    @asynccontextmanager
-    async def open_crawl(
-        profile: Path, route: dict[str, Any], *, line: str
-    ) -> AsyncIterator[object]:
-        assert profile == pool.profile(probe)
-        yield object()
-
-    monkeypatch.setattr(pool._browsers, "open_crawl", open_crawl)
-    monkeypatch.setattr(crawl, "_read", AsyncMock(side_effect=Retry("列表读取中止")))
+    monkeypatch.setattr(
+        crawl.tiktok_client.ProfileClient, "fetch", AsyncMock(side_effect=Retry("列表读取中止"))
+    )
     crawler = crawl.Crawler(pool, pool._scheduler, pool._browsers)
     task = ClaimedTask(
         "task", 1, CRAWL_CREATOR, "attempt", {"creator": {"handle": "a"}, "max_works": 5}

@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from video_crawler import tiktok
 from video_crawler.settings import MAX_VIDEO_HEIGHT
 from video_crawler.tiktok_client.transport import (
+    HttpSession,
     ListingFailure,
     async_get,
     cookie_header,
@@ -68,6 +69,7 @@ class CreatorListingClient:
     region: str = "US"
     language: str = "en-US"
     empty_delays: tuple[float, ...] = (2.0, 4.0)
+    session: HttpSession | None = None
 
     def build_url(
         self,
@@ -128,6 +130,7 @@ class CreatorListingClient:
         if cookies := cookie_header(self.cookies):
             headers["cookie"] = cookies
 
+        extra: dict[str, object] = {"session": self.session} if self.session is not None else {}
         empty_delays = iter(self.empty_delays)
         retried_500 = False
         while True:
@@ -138,6 +141,7 @@ class CreatorListingClient:
                 timeout=self.timeout,
                 line=line,
                 step="作品列表",
+                **extra,
             )
             if on_response is not None:
                 on_response(response.status, len(response.body))

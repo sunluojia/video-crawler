@@ -80,9 +80,11 @@ async def test_creator_probe_uses_http_without_opening_chrome(
     (result,) = await probe.run_probe(handle=HANDLE, proxy=PROXY, user_agent=AGENT)
 
     browsers.assert_not_called()
-    profile_client.assert_called_once_with(AGENT, cookies=None, proxy=PROXY)
+    shared_session = profile_client.call_args.kwargs["session"]
+    assert isinstance(shared_session, probe.tiktok_client.HttpSession)
+    profile_client.assert_called_once_with(AGENT, cookies=None, proxy=PROXY, session=shared_session)
     profile_client.return_value.fetch.assert_awaited_once_with(HANDLE)
-    creator_client.assert_called_once_with(AGENT, cookies={}, proxy=PROXY)
+    creator_client.assert_called_once_with(AGENT, cookies={}, proxy=PROXY, session=shared_session)
     creator_client.return_value.fetch_items.assert_awaited_once_with(HANDLE, PROFILE.sec_uid)
     assert result.ok and result.creator_items == 0 and result.api_items is None
     assert (result.sec_uid, result.follower_count, result.video_count) == ("sec-id", 42, 3)
@@ -194,6 +196,8 @@ async def test_api_probe_captures_once_and_reuses_the_session(
         line="probe",
     )
     browser.stop.assert_awaited_once()
+    shared_session = run_round.await_args_list[0].kwargs["session"]
+    assert isinstance(shared_session, probe.tiktok_client.HttpSession)
     assert run_round.await_args_list == [
         call(
             i,
@@ -203,6 +207,7 @@ async def test_api_probe_captures_once_and_reuses_the_session(
             user_agent=AGENT,
             cookies=COOKIES,
             template=TEMPLATE,
+            session=shared_session,
         )
         for i in (1, 2, 3)
     ]

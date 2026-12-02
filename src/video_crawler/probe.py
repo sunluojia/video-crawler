@@ -104,11 +104,15 @@ async def run_probe_round(
     user_agent: str,
     cookies: Mapping[str, str] | None = None,
     template: tiktok_client.ListingTemplate | None = None,
+    session: tiktok_client.HttpSession | None = None,
 ) -> ProbeRound:
     started = monotonic()
     result = ProbeRound(round_no, handle)
+    session_kw: dict[str, object] = {"session": session} if session is not None else {}
     try:
-        creator = await ProfileClient(user_agent, cookies=cookies, proxy=proxy).fetch(handle)
+        creator = await ProfileClient(user_agent, cookies=cookies, proxy=proxy, **session_kw).fetch(
+            handle
+        )
         result = replace(
             result,
             profile_ok=True,
@@ -122,14 +126,18 @@ async def run_probe_round(
         if listing in ("creator", "both"):
             if not creator.sec_uid:
                 raise Retry("达人主页缺少 secUid")
-            client = CreatorListingClient(user_agent, cookies=cookies or {}, proxy=proxy)
+            client = CreatorListingClient(
+                user_agent, cookies=cookies or {}, proxy=proxy, **session_kw
+            )
             items = await client.fetch_items(handle, creator.sec_uid)
             result = replace(result, creator_items=len(items))
         if listing in ("api", "both"):
             if template is None:
                 raise Retry("缺少签名作品列表参数模板")
             referer = tiktok_client.PROFILE_URL.format(handle=handle)
-            post = tiktok_client.PostListingClient(template, referer=referer, proxy=proxy)
+            post = tiktok_client.PostListingClient(
+                template, referer=referer, proxy=proxy, **session_kw
+            )
             payload = await post.fetch_page("0", sec_uid=creator.sec_uid)
             api_items: object = payload.get("itemList")
             if api_items is None and payload.get("hasMore") == 0:
@@ -169,19 +177,21 @@ async def run_probe(
                 await browsers.stop()
 
     results: list[ProbeRound] = []
-    for round_no in range(1, rounds + 1):
-        if round_no > 1 and round_delay > 0:
-            await asyncio.sleep(round_delay)
-        result = await run_probe_round(
-            round_no,
-            handle=handle,
-            listing=listing,
-            proxy=proxy,
-            user_agent=user_agent,
-            cookies=cookies,
-            template=template,
-        )
-        results.append(result)
+    async with tiktok_client.HttpSession(proxy) as http_session:
+        for round_no in range(1, rounds + 1):
+            if round_no > 1 and round_delay > 0:
+                await asyncio.sleep(round_delay)
+            result = await run_probe_round(
+                round_no,
+                handle=handle,
+                listing=listing,
+                proxy=proxy,
+                user_agent=user_agent,
+                cookies=cookies,
+                template=template,
+                session=http_session,
+            )
+            results.append(result)
     return results
 
 

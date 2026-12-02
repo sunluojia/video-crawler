@@ -57,6 +57,10 @@ class Crawler:
         self._max_video_height = max_video_height
         self._active: dict[str, CrawlProgress] = {}
         self._templates: dict[str, tuple[str | None, tiktok_client.ListingTemplate]] = {}
+        self._http = tiktok_client.HttpSessionPool()
+
+    async def close(self) -> None:
+        await self._http.close()
 
     def progress(self) -> list[CrawlProgress]:
         return list(self._active.values())
@@ -111,14 +115,19 @@ class Crawler:
         def update_progress(pages: int, works: int) -> None:
             progress.pages_read, progress.works_found = pages, works
 
+        proxy: str | None = None
+
         async def read_crawl() -> dict:
-            nonlocal crawled_profile, refreshed_session
+            nonlocal crawled_profile, refreshed_session, proxy
             proxy = await proxy_url(lease.route)
+            http_session = await self._http.get(proxy)
             session = identity.session
             user_agent = session.user_agent if session else DEFAULT_USER_AGENT
             cookies = session.cookies if session else {}
             progress.stage = "profile"
-            profile = tiktok_client.ProfileClient(user_agent, cookies=cookies, proxy=proxy)
+            profile = tiktok_client.ProfileClient(
+                user_agent, cookies=cookies, proxy=proxy, session=http_session
+            )
             creator = await profile.fetch(handle, line=line)
             if creator.is_gone:
                 return {"conclusion": "not_found", "profile": None}
@@ -135,7 +144,7 @@ class Crawler:
 
             if limit <= CREATOR_BATCH_LIMIT and creator.sec_uid:
                 primary = tiktok_client.CreatorListingClient(
-                    user_agent, cookies=cookies, proxy=proxy
+                    user_agent, cookies=cookies, proxy=proxy, session=http_session
                 )
                 items = await primary.fetch_items(
                     handle, creator.sec_uid, line=line, on_response=note_response
@@ -175,7 +184,10 @@ class Crawler:
                         )
                     self._templates[identity.id] = (refreshed_session.token, template)
                 client = tiktok_client.PostListingClient(
-                    template, referer=f"https://www.tiktok.com/@{handle}", proxy=proxy
+                    template,
+                    referer=f"https://www.tiktok.com/@{handle}",
+                    proxy=proxy,
+                    session=http_session,
                 )
                 _, works = await tiktok_client.read_post_listing(
                     client,
@@ -231,6 +243,8 @@ class Crawler:
             if progress.stage == "listing":
                 failure.profile = crawled_profile
             detail = failure.reason
+            if proxy_connection_error(detail) or isinstance(error.__cause__, OSError):
+                await self._http.discard(proxy)
             if proxy_connection_error(detail) and not await proxy_reachable(lease.route):
                 outcome, detail = "proxy_down", "连接代理失败，复查代理端口无响应"
                 raise Wait(60, detail, CRAWL) from error

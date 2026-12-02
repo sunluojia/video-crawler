@@ -204,6 +204,7 @@ async def _serve(settings: Settings, redis: Redis) -> None:
         except RedisError as error:
             log.warning("退出时身份元数据写入 Redis 失败：%s", error)
         finally:
+            await crawler.close()
             await browsers.stop()
         with contextlib.suppress(httpx.HTTPError):
             await scheduler.withdraw()

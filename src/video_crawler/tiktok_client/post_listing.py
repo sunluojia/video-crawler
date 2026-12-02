@@ -14,6 +14,7 @@ from video_crawler.tiktok_client.creator_listing import generate_device_id
 from video_crawler.tiktok_client.signing import SigningParams
 from video_crawler.tiktok_client.transport import (
     BrowserFallbackNeeded,
+    HttpSession,
     ListingFailure,
     async_get,
     cookie_header,
@@ -43,6 +44,7 @@ class PostListingClient:
     proxy: str | None = None
     timeout: float = 30.0
     empty_delays: tuple[float, ...] = (3.0, 6.0)
+    session: HttpSession | None = None
 
     def build_query(
         self,
@@ -89,6 +91,7 @@ class PostListingClient:
             "referer": self.referer,
             "accept": "application/json, text/plain, */*",
         }
+        extra: dict[str, object] = {"session": self.session} if self.session is not None else {}
         has_device_id = bool(signing.query_param(self.template.raw_query, "device_id"))
         device_id = None
         empty_delays = iter(self.empty_delays)
@@ -102,6 +105,7 @@ class PostListingClient:
                 timeout=self.timeout,
                 line=line,
                 step="作品列表",
+                **extra,
             )
             if on_response is not None:
                 on_response(response.status, len(response.body))

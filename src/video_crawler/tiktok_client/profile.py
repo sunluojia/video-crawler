@@ -91,6 +91,7 @@ class ProfileClient:
     proxy: str | None = None
     timeout: float = 25.0
     language: str = "en-US"
+    session: transport.HttpSession | None = None
 
     async def fetch(self, handle: str, *, line: str | None = None) -> CreatorProfile:
         """Fetch a creator page and retry an ordinary HTTP failure once."""
@@ -103,6 +104,7 @@ class ProfileClient:
         if cookie := transport.cookie_header(self.cookies):
             headers["cookie"] = cookie
 
+        extra: dict[str, object] = {"session": self.session} if self.session is not None else {}
         request = partial(
             transport.async_get,
             PROFILE_URL.format(handle=handle),
@@ -111,6 +113,7 @@ class ProfileClient:
             timeout=self.timeout,
             line=line,
             step=step,
+            **extra,
         )
         response = await request()
         if wait := transport.http_wait_for_status(

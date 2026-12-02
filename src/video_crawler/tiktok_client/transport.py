@@ -1,6 +1,8 @@
 """TikTok HTTP transport and scheduler-facing failure handling."""
 
 import asyncio
+import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -9,6 +11,7 @@ from math import ceil
 from typing import Literal
 
 from curl_cffi import CurlError, requests
+from curl_cffi.requests import AsyncSession
 
 from video_crawler.errors import Retry, Wait
 from video_crawler.scheduler import CRAWL, MAX_RETRY_AFTER
@@ -101,6 +104,105 @@ def proxy_connection_error(message: str) -> bool:
     )
 
 
+class HttpSession:
+    """Reusable Chrome TLS HTTP/2 session bound to one proxy (never persists cookies)."""
+
+    def __init__(self, proxy: str | None = None) -> None:
+        self.proxy = proxy
+        self._session: AsyncSession | None = None
+
+    def _client(self) -> AsyncSession:
+        if self._session is None:
+            self._session = AsyncSession(
+                impersonate="chrome",
+                proxy=self.proxy,
+                trust_env=False,
+                discard_cookies=True,
+            )
+        return self._session
+
+    async def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout: float = 25.0,
+        allow_redirects: bool = True,
+        line: str | None = None,
+        step: str = "请求",
+    ) -> HttpResponse:
+        try:
+            response = await self._client().get(
+                url,
+                headers=dict(headers),
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+                quote=False,
+            )
+        except (CurlError, OSError) as error:
+            raise Retry(f"{step}失败：{type(error).__name__}: {error}", line) from error
+        return HttpResponse(
+            response.status_code,
+            response.content,
+            {name.lower(): value for name, value in response.headers.items() if value is not None},
+        )
+
+    async def close(self) -> None:
+        if self._session is not None:
+            session, self._session = self._session, None
+            await session.close()
+
+    async def __aenter__(self) -> "HttpSession":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+
+class HttpSessionPool:
+    """Keep-alive pool of proxy-bound Chrome TLS sessions with LRU and idle eviction."""
+
+    def __init__(self, *, max_size: int = 16, idle_ttl: float = 120.0) -> None:
+        self._max_size = max_size
+        self._idle_ttl = idle_ttl
+        self._sessions: OrderedDict[str | None, tuple[HttpSession, float]] = OrderedDict()
+
+    async def get(self, proxy: str | None) -> HttpSession:
+        now = time.monotonic()
+        expired = [
+            key for key, (_, used_at) in self._sessions.items() if now - used_at > self._idle_ttl
+        ]
+        for key in expired:
+            session, _ = self._sessions.pop(key)
+            await session.close()
+
+        entry = self._sessions.get(proxy)
+        if entry is not None:
+            session, _ = entry
+            self._sessions.move_to_end(proxy)
+            self._sessions[proxy] = (session, now)
+            return session
+
+        while len(self._sessions) >= self._max_size:
+            _, (evicted, _) = self._sessions.popitem(last=False)
+            await evicted.close()
+
+        session = HttpSession(proxy=proxy)
+        self._sessions[proxy] = (session, now)
+        return session
+
+    async def discard(self, proxy: str | None) -> None:
+        entry = self._sessions.pop(proxy, None)
+        if entry is not None:
+            await entry[0].close()
+
+    async def close(self) -> None:
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        for session, _ in sessions:
+            await session.close()
+
+
 async def async_get(
     url: str,
     *,
@@ -110,8 +212,18 @@ async def async_get(
     allow_redirects: bool = True,
     line: str | None = None,
     step: str = "请求",
+    session: HttpSession | None = None,
 ) -> HttpResponse:
-    """Run a Chrome TLS GET off the event loop, preserving the raw URL."""
+    """Run a Chrome TLS GET, reusing a keep-alive session when supplied."""
+    if session is not None:
+        return await session.get(
+            url,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+            line=line,
+            step=step,
+        )
     try:
         response = await asyncio.to_thread(
             requests.get,

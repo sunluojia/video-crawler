@@ -69,7 +69,7 @@ def profile_response(
     sec_uid: str | None = "alice-uid",
     handle: str | None = "alice",
 ) -> HttpResponse:
-    detail: dict[str, object] = {"statusCode": status_code}
+    detail: dict[str, object] = {"statusCode": status_code, "userInfo": {}}
     if handle is not None:
         detail["userInfo"] = {
             "user": {
@@ -837,6 +837,26 @@ def pinned(attempt: CrawlAttempt, tmp_path: Path) -> tuple[IdentityPool, Identit
     identity.static_ready_at = 0
     attempt.crawler._pool = pool
     return pool, identity
+
+
+async def test_static_unavailable_creator_preserves_pinned_identity(
+    attempt: CrawlAttempt, pinned: tuple[IdentityPool, Identity]
+) -> None:
+    pool, identity = pinned
+    session = identity.session
+    attempt.http.side_effect = [profile_response(status_code=209002, handle=None)]
+
+    assert await attempt.crawler(task()) == {"conclusion": "not_found", "profile": None}
+    assert attempt.paths() == ["/@alice"]
+    attempt.scheduler.release.assert_awaited_once_with(
+        attempt.lease, "normal", None, None, listing_result=None
+    )
+    attempt.browsers.open_crawl.assert_not_called()
+    attempt.browsers.invalidate.assert_not_called()
+    assert identity.session is session and not identity.busy
+    assert identity.static_risk is None and identity.cooldown_until == 0
+    identity.static_ready_at = 0
+    assert pool.take_static(attempt.lease.line) is identity
 
 
 @pytest.mark.parametrize(

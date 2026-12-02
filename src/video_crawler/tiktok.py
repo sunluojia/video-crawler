@@ -43,6 +43,7 @@ _MEDIA_EXTENSIONS = (".mp4", ".m4v", ".webm", ".m3u8", ".mpd", ".m4s", ".ts")
 _MEDIA_PATHS = ("/video/tos/", "/aweme/v1/play/", "/aweme/v1/playwm/")
 USER_GONE = 10221
 """账号不存在或已封禁（statusMsg 为 user banned）。"""
+GONE_STATUS_CODES = (USER_GONE, 209002)
 ITEM_GONE = 10204
 """作品不存在（item doesn't exist）。"""
 ITEM_PRIVATE = (10216, 10222)
@@ -152,7 +153,7 @@ def profile_of(data: dict, handle: str) -> tuple[str | None, dict | None]:
     detail = data.get("webapp.user-detail") or {}
     user = (detail.get("userInfo") or {}).get("user")
     if not user:
-        if detail.get("statusCode") == USER_GONE:
+        if detail.get("statusCode") in GONE_STATUS_CODES:
             return "not_found", None
         raise ValueError(
             f"主页没有账号资料（{detail.get('statusCode')} {detail.get('statusMsg')}）"

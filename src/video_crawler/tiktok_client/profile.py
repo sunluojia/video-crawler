@@ -2,16 +2,15 @@
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 from video_crawler.errors import Retry
-from video_crawler.tiktok import scope_in_html
+from video_crawler.tiktok import GONE_STATUS_CODES, USER_GONE, scope_in_html
 
 from . import transport
 
 PROFILE_URL = "https://www.tiktok.com/@{handle}"
-USER_GONE = 10221
 USER_PRIVATE = 10222
 
 
@@ -48,10 +47,13 @@ class CreatorProfile:
     heart_count: int | None
     video_count: int | None
     status_code: int | None
+    has_user: bool = field(default=False, kw_only=True)
 
     @property
     def is_gone(self) -> bool:
-        return self.status_code == USER_GONE
+        return self.status_code == USER_GONE or (
+            not self.has_user and self.status_code in GONE_STATUS_CODES
+        )
 
     @property
     def is_private(self) -> bool:
@@ -103,6 +105,7 @@ def parse_profile(html: str) -> CreatorProfile | None:
         heart_count=_integer(stats.get("heartCount")),
         video_count=_integer(stats.get("videoCount")),
         status_code=_integer(detail.get("statusCode")),
+        has_user=bool(user),
     )
 
 

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from video_crawler import tiktok
 from video_crawler.errors import Retry
 from video_crawler.tiktok_client import (
     CreatorProfile,
@@ -65,6 +66,7 @@ def test_parse_normal_profile() -> None:
         heart_count=75,
         video_count=0,
         status_code=0,
+        has_user=True,
     )
     assert not profile.is_gone
     assert not profile.is_private
@@ -86,6 +88,30 @@ def test_parse_account_status(status: int, gone: bool, private: bool) -> None:
     assert profile.is_gone is gone
     assert profile.is_private is private
     assert profile.to_crawled_profile() is None
+
+
+@pytest.mark.parametrize("user_info", [{}, {"user": {}}])
+def test_unavailable_status_with_empty_user_info(user_info: dict[str, object]) -> None:
+    scope: dict[str, object] = {
+        "webapp.user-detail": {"statusCode": 209002, "userInfo": user_info, "statusMsg": ""}
+    }
+    profile = parse_profile(_html(scope))
+    assert profile is not None and profile.is_gone
+    assert profile.status_code == 209002
+    assert profile.to_crawled_profile() is None
+    assert tiktok.profile_of(scope, "alice") == ("not_found", None)
+
+
+def test_unavailable_status_with_user_data() -> None:
+    scope: dict[str, object] = {
+        "webapp.user-detail": {"statusCode": 209002, "userInfo": {"user": {"id": "42"}}}
+    }
+    profile = parse_profile(_html(scope))
+    assert profile is not None and not profile.is_gone
+    assert profile.status_code == 209002
+    assert profile.user_id == "42"
+    with pytest.raises(ValueError, match=r"None.*alice"):
+        tiktok.profile_of(scope, "alice")
 
 
 def test_parse_private_account_with_empty_nickname() -> None:

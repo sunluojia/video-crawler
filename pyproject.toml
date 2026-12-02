@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 video-crawler = "video_crawler.main:main"
+video-probe = "video_crawler.probe:main"
 
 [build-system]
 requires = ["setuptools>=75"]

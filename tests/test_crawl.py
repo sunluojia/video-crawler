@@ -1,22 +1,25 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import pytest
 
-from video_crawler import crawl, tiktok
+from video_crawler import crawl, routes, tiktok
 from video_crawler.api import control_api
-from video_crawler.browser import Session
+from video_crawler.browser import Browsers, Session
 from video_crawler.errors import Retry, Wait
 from video_crawler.identities import Identity
 from video_crawler.runner import Runner
 from video_crawler.scheduler import CRAWL, ClaimedTask, Lease
+from video_crawler.settings import Settings
 
 
 async def test_profile_and_listing_progress_use_the_same_browser_and_keep_early_responses(
@@ -35,10 +38,11 @@ async def test_profile_and_listing_progress_use_the_same_browser_and_keep_early_
             "max_works": 5,
         },
     )
-    lease = Lease("lease", "direct:test", {"kind": "direct"})
+    lease = Lease("lease", "direct:test", {"kind": "direct", "dynamic": False})
     identity = Identity("visitor")
     pool = SimpleNamespace(
         take=Mock(return_value=identity),
+        available_for_crawl=Mock(return_value=[identity]),
         profile=Mock(return_value=tmp_path / "visitor"),
         note=Mock(),
         refreshed=Mock(),
@@ -104,7 +108,9 @@ async def test_profile_and_listing_progress_use_the_same_browser_and_keep_early_
     async def open_browser(profile, route, *, line):
         yield page
 
-    browsers = SimpleNamespace(open_crawl=Mock(side_effect=open_browser))
+    browsers = SimpleNamespace(
+        open_crawl=Mock(side_effect=open_browser), hot_profiles_for=Mock(return_value=set())
+    )
     media_cache = tiktok.MediaCache()
     crawler = crawl.Crawler(
         pool, scheduler, browsers, media_cache=media_cache, max_video_height=540
@@ -158,7 +164,9 @@ async def test_profile_and_listing_progress_use_the_same_browser_and_keep_early_
         pool.profile(identity), lease.route, line=lease.line
     )
     assert page.remove_listener.call_args_list == handler.call_args_list
-    scheduler.lease.assert_awaited_once_with(CRAWL, task.task_id, [], attempt_id=task.attempt_id)
+    scheduler.lease.assert_awaited_once_with(
+        CRAWL, task.task_id, [], attempt_id=task.attempt_id, purpose="crawl_creator"
+    )
     scheduler.release.assert_awaited_once_with(
         lease, "normal", None, None, listing_result="complete"
     )
@@ -171,7 +179,9 @@ async def test_listing_is_skipped_for_private_or_missing_creators(monkeypatch, c
     progress = crawl.CrawlProgress("task", "alice", 5, stage="profile")
     monkeypatch.setattr(crawl, "_read_profile", AsyncMock(return_value=(conclusion, None)))
     page = SimpleNamespace(on=Mock(), remove_listener=Mock())
-    assert await crawl._read(page, {}, "direct:test", Mock(), progress, identity_id="visitor") == {
+    assert await crawl._read(
+        page, {}, "direct:test", Mock(), progress, identity_id="visitor", task_retry_count=0
+    ) == {
         "conclusion": conclusion,
         "profile": None,
     }
@@ -187,11 +197,15 @@ def listing_attempt(monkeypatch):
         "attempt",
         {"creator": {"handle": "alice"}, "cutoff": "2026-11-20T00:00:00Z", "max_works": 5},
     )
-    lease = Lease("lease", "proxy:test", {"kind": "proxy"})
+    lease = Lease("lease", "proxy:test", {"kind": "proxy", "dynamic": False})
     scheduler = SimpleNamespace(lease=AsyncMock(return_value=lease), release=AsyncMock())
     identity = Identity("abc123def456")
     pool = SimpleNamespace(
-        take=Mock(return_value=identity), profile=Mock(), note=Mock(), give_back=Mock()
+        take=Mock(return_value=identity),
+        available_for_crawl=Mock(return_value=[identity]),
+        profile=Mock(),
+        note=Mock(),
+        give_back=Mock(),
     )
     handlers = {}
     page = SimpleNamespace(
@@ -206,7 +220,7 @@ def listing_attempt(monkeypatch):
     async def open_browser(profile, route, *, line):
         yield page
 
-    browsers = SimpleNamespace(open_crawl=open_browser)
+    browsers = SimpleNamespace(open_crawl=open_browser, hot_profiles_for=Mock(return_value=set()))
     monkeypatch.setattr(crawl, "session_of", AsyncMock(return_value=None))
     crawler = crawl.Crawler(pool, scheduler, browsers)
 
@@ -222,6 +236,7 @@ def listing_attempt(monkeypatch):
         note=pool.note,
         identity=identity,
         give_back=pool.give_back,
+        browsers=browsers,
         with_profile=with_profile,
         run=crawler,
     )
@@ -273,6 +288,7 @@ async def test_listing_reports_distinct_response_failures(
     listing_attempt, caplog, status, body, result, detail, reloads
 ):
     attempt = listing_attempt
+    attempt.lease.route["dynamic"] = True
     caplog.set_level("INFO", logger=crawl.__name__)
     read = (
         AsyncMock(side_effect=body) if isinstance(body, Exception) else AsyncMock(return_value=body)
@@ -306,8 +322,9 @@ async def test_listing_reports_distinct_response_failures(
         assert caught.value.seconds == (seconds or 60)
         read.assert_not_awaited()
     else:
-        with pytest.raises(Retry, match=detail):
+        with pytest.raises(Retry, match=detail) as caught:
             await attempt.run(attempt.task)
+        assert caught.value.fast_dynamic_retry is (result == "empty_response")
         outcome, seconds = "suspect", None
 
     args, fields = attempt.release.await_args
@@ -328,11 +345,27 @@ async def test_listing_reports_distinct_response_failures(
     assert responses == [
         {
             "identity_id": attempt.identity.id,
+            "task_id": attempt.task.task_id,
             "line": attempt.lease.line,
+            "proxy_line": attempt.lease.line,
             "status": status,
             "content_bytes": len(body) if status == 200 and isinstance(body, bytes) else None,
         }
     ] * (1 + reloads)
+    [metrics] = [
+        json.loads(message.removeprefix("listing_attempt "))
+        for message in caplog.messages
+        if message.startswith("listing_attempt ")
+    ]
+    assert metrics["task_id"] == attempt.task.task_id
+    assert metrics["proxy_line"] == attempt.lease.line
+    assert metrics["empty_200_count"] == (2 if result == "empty_response" else 0)
+    assert metrics["retry_count"] == reloads
+    assert metrics["task_retry_count"] == attempt.task.attempts
+    if result == "complete":
+        assert metrics["first_valid_list_wait_ms"] >= 0
+    else:
+        assert metrics["first_valid_list_wait_ms"] is None
     assert "url-marker" not in caplog.text
     assert "cookie-marker" not in caplog.text
     assert "statusCode" not in caplog.text
@@ -403,20 +436,267 @@ async def test_a_listing_proxy_error_requires_a_failed_connection_check(
     )
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
 async def test_an_idle_listing_returns_its_lease_without_reloading_the_profile(
-    listing_attempt, monkeypatch
+    listing_attempt, monkeypatch, dynamic
 ):
     attempt = listing_attempt
+    attempt.lease.route["dynamic"] = dynamic
     monkeypatch.setattr(crawl, "WAIT_PAGE", 0.01)
 
     async def profile(*_):
         return None, None
 
     attempt.with_profile(profile)
-    with pytest.raises(Retry, match="等待响应超时"):
+    with pytest.raises(Retry, match="等待响应超时") as caught:
         await attempt.run(attempt.task)
+    assert caught.value.fast_dynamic_retry is dynamic
     attempt.page.mouse.wheel.assert_awaited_once()
     attempt.page.reload.assert_not_awaited()
+    assert attempt.release.await_args.kwargs["listing_result"] == "read_failed"
+
+
+@pytest.mark.parametrize(
+    ("route", "forwarded_bytes", "proxy_probed"),
+    [
+        pytest.param({"protocol": "http"}, 0, False, id="unused"),
+        pytest.param({"protocol": "http"}, 100, False, id="traffic-seen"),
+        pytest.param({"protocol": "auto"}, 0, True, id="auto-probed"),
+        pytest.param({"kind": "local_port"}, None, True, id="local-port-probed"),
+    ],
+)
+@pytest.mark.parametrize("reuse_context", [False, True], ids=["one-off", "reuse"])
+@pytest.mark.parametrize(
+    "message", ["profile is already in use", "Failed to launch the browser process"]
+)
+async def test_local_browser_launch_failure_only_marks_a_traffic_free_lease_unused(
+    listing_attempt, monkeypatch, tmp_path, route, forwarded_bytes, proxy_probed, reuse_context,
+    message,
+):
+    attempt = listing_attempt
+    attempt.lease.route.update(route, dynamic=True, host="127.0.0.1", port=1234)
+    if forwarded_bytes is not None:
+        attempt.lease.route["_traffic"] = routes.RelayTraffic(
+            attempt.lease.line, "crawl_creator", dynamic=True, tx_bytes=forwarded_bytes
+        )
+    probe = AsyncMock(return_value=False)
+    monkeypatch.setattr(routes, "socks5_answers", probe)
+    manager = Browsers("chrome", reuse_browser_context=reuse_context)
+    launch = AsyncMock(side_effect=crawl.BrowserError(message))
+    manager._playwright = SimpleNamespace(
+        chromium=SimpleNamespace(launch_persistent_context=launch)
+    )
+    read, check_proxy = AsyncMock(), AsyncMock()
+
+    @asynccontextmanager
+    async def open_browser(_profile, route, *, line):
+        async with manager.open_crawl(tmp_path, route, line=line) as page:
+            yield page
+
+    monkeypatch.setattr(attempt.browsers, "open_crawl", open_browser)
+    monkeypatch.setattr(crawl, "_read", read)
+    monkeypatch.setattr(crawl, "proxy_reachable", check_proxy)
+    with pytest.raises(Retry, match=message) as caught:
+        await attempt.run(attempt.task)
+    launch.assert_awaited_once()
+    read.assert_not_awaited()
+    check_proxy.assert_not_awaited()
+    if proxy_probed:
+        probe.assert_awaited_once_with("127.0.0.1", 1234)
+    else:
+        probe.assert_not_awaited()
+    proxy_used = bool(forwarded_bytes or proxy_probed)
+    assert caught.value.line == (attempt.lease.line if proxy_used else None)
+    assert caught.value.fast_dynamic_retry is proxy_used
+    attempt.release.assert_awaited_once_with(
+        attempt.lease,
+        "suspect" if proxy_used else "unused",
+        f"浏览器出错：{message}",
+        None,
+        listing_result=None,
+    )
+    attempt.give_back.assert_called_once_with(attempt.identity, "neutral")
+
+
+@pytest.mark.parametrize(
+    ("code", "forwarded_bytes", "auth_failed", "expected_error", "outcome", "probes"),
+    [
+        ("ERR_PROXY_CONNECTION_FAILED", 0, False, Wait, "proxy_down", 1),
+        ("ERR_TUNNEL_CONNECTION_FAILED", 0, False, Wait, "proxy_down", 1),
+        ("ERR_TUNNEL_CONNECTION_FAILED", 100, True, Wait, "auth_failed", 0),
+        ("ERR_CONNECTION_RESET", 0, False, Retry, "suspect", 0),
+        (None, 100, False, asyncio.CancelledError, "normal", 0),
+    ],
+)
+async def test_errors_before_page_handoff_keep_their_lease_outcomes(
+    listing_attempt, monkeypatch, code, forwarded_bytes, auth_failed, expected_error,
+    outcome, probes,
+):
+    attempt = listing_attempt
+    attempt.lease.route["_traffic"] = routes.RelayTraffic(
+        attempt.lease.line,
+        "crawl_creator",
+        dynamic=False,
+        tx_bytes=forwarded_bytes,
+        auth_failed=auth_failed,
+    )
+    error = crawl.BrowserError(f"net::{code}") if code else asyncio.CancelledError()
+    launch = AsyncMock(side_effect=error)
+    probe = AsyncMock(return_value=False)
+
+    @asynccontextmanager
+    async def open_browser(*_args, **_kwargs):
+        await launch()
+        yield
+
+    monkeypatch.setattr(attempt.browsers, "open_crawl", open_browser)
+    monkeypatch.setattr(crawl, "proxy_reachable", probe)
+    with pytest.raises(expected_error):
+        await attempt.run(attempt.task)
+    assert probe.await_count == probes
+    if probes:
+        probe.assert_awaited_once_with(attempt.lease.route)
+    attempt.release.assert_awaited_once()
+    assert attempt.release.await_args.args[1] == outcome
+    attempt.give_back.assert_called_once_with(attempt.identity, "neutral")
+
+
+async def test_proxy_recheck_cancel_releases_used_lease_as_normal(listing_attempt, monkeypatch):
+    attempt = listing_attempt
+    attempt.lease.route["_traffic"] = routes.RelayTraffic(
+        attempt.lease.line, "crawl_creator", dynamic=False, tx_bytes=100
+    )
+    probe = AsyncMock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr(crawl, "proxy_reachable", probe)
+    attempt.with_profile(crawl.BrowserError("net::ERR_PROXY_CONNECTION_FAILED"))
+
+    with pytest.raises(asyncio.CancelledError):
+        await attempt.run(attempt.task)
+
+    probe.assert_awaited_once_with(attempt.lease.route)
+    attempt.release.assert_awaited_once()
+    assert attempt.release.await_args.args[1] == "normal"
+    attempt.give_back.assert_called_once_with(attempt.identity, "neutral")
+
+
+async def test_browser_error_keeps_the_dynamic_lease_line_for_retry(listing_attempt):
+    attempt = listing_attempt
+    attempt.lease.route["dynamic"] = True
+    attempt.with_profile(crawl.BrowserError("context closed"))
+    with pytest.raises(Retry, match="context closed") as caught:
+        await attempt.run(attempt.task)
+    assert caught.value.fast_dynamic_retry and caught.value.line == attempt.lease.line
+
+
+@pytest.mark.parametrize(
+    "request_line", [b"CONNECT example.test:443", b"GET http://example.test/"]
+)
+async def test_upstream_proxy_407_uses_auth_defer_instead_of_dynamic_fast_retry(
+    listing_attempt, monkeypatch, request_line
+):
+    attempt = listing_attempt
+    monkeypatch.setattr(routes, "_proxy_traffic", {})
+    proxy_probe = AsyncMock()
+    monkeypatch.setattr(crawl, "proxy_reachable", proxy_probe)
+
+    async def upstream(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    attempt.lease.route.update(
+        dynamic=True,
+        protocol="http",
+        host="127.0.0.1",
+        port=server.sockets[0].getsockname()[1],
+        username="user",
+        password="password",
+        _traffic=routes.RelayTraffic(attempt.lease.line, "crawl_creator", dynamic=True),
+    )
+
+    async def profile(*_):
+        async with routes.browser_proxy(attempt.lease.route) as proxy:
+            relay = urlsplit(proxy["server"])
+            reader, writer = await asyncio.open_connection(relay.hostname, relay.port)
+            try:
+                writer.write(request_line + b" HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                await writer.drain()
+                assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 407 ")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            raise crawl.BrowserError("net::ERR_TUNNEL_CONNECTION_FAILED")
+
+    attempt.with_profile(profile)
+    scheduler = SimpleNamespace(defer=AsyncMock(), instance="crawler", session_id=uuid4())
+    settings = Settings(service_token="t" * 16, crawl_dynamic_fast_mode=True)
+    runner = Runner(
+        scheduler,
+        {"crawl_creator": attempt.run},
+        {},
+        available_identities=lambda: 1,
+        publish=AsyncMock(),
+        settings=settings,
+    )
+    async with server, asyncio.timeout(4):
+        await runner.attempt(attempt.task)
+    assert attempt.lease.auth_failed
+    proxy_probe.assert_not_awaited()
+    attempt.release.assert_awaited_once_with(
+        attempt.lease, "auth_failed", "代理认证失败（407）", None, listing_result=None
+    )
+    scheduler.defer.assert_awaited_once_with(
+        attempt.task.attempt_id, 60, "代理认证失败（407）", False, None
+    )
+
+
+@pytest.mark.parametrize(
+    ("message", "attempts", "delay"),
+    [
+        ("Target page, context or browser has been closed", 0, 7),
+        ("Execution context was destroyed, most likely because of a navigation", 1, 19),
+    ],
+)
+async def test_listing_body_context_failure_uses_configured_fast_retry(
+    listing_attempt, monkeypatch, message, attempts, delay
+):
+    attempt = listing_attempt
+    attempt.lease.route["dynamic"] = True
+    monkeypatch.setenv("VC_CRAWL_DYNAMIC_FAST_MODE", "true")
+    monkeypatch.setenv("VC_CRAWL_DYNAMIC_RETRY_SECONDS", "[7, 19]")
+    monkeypatch.setattr("video_crawler.runner.random.uniform", lambda *_: 1)
+
+    async def profile(*_):
+        await attempt.handlers["response"](
+            SimpleNamespace(
+                url="https://www.tiktok.com/api/post/item_list/?cursor=0",
+                status=200,
+                body=AsyncMock(side_effect=crawl.BrowserError(message)),
+            )
+        )
+        return None, None
+
+    attempt.with_profile(profile)
+    scheduler = SimpleNamespace(defer=AsyncMock(), instance="crawler", session_id=uuid4())
+    runner = Runner(
+        scheduler,
+        {"crawl_creator": attempt.run},
+        {},
+        available_identities=lambda: 1,
+        publish=AsyncMock(),
+        settings=Settings(service_token="t" * 16),
+    )
+    await runner.attempt(replace(attempt.task, attempts=attempts))
+    scheduler.defer.assert_awaited_once_with(
+        attempt.task.attempt_id, delay, "作品列表正文读取失败", True, attempt.lease.line
+    )
     assert attempt.release.await_args.kwargs["listing_result"] == "read_failed"
 
 

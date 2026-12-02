@@ -6,7 +6,7 @@ from base64 import b64encode
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -15,7 +15,7 @@ from video_crawler import download
 from video_crawler.browser import Browsers
 from video_crawler.download import Broken, Skip, Stop
 from video_crawler.errors import Retry
-from video_crawler.proxycheck import Incomplete, proxy_address
+from video_crawler.proxycheck import Incomplete, check_proxy, proxy_address
 from video_crawler.proxycheck import download as speed_download
 from video_crawler.routes import browser_proxy, proxy_url
 
@@ -132,7 +132,7 @@ async def test_a_proxy_without_password_goes_to_the_browser_as_is():
 )
 async def test_browser_uses_the_granted_route(tmp_path, route, expected_args, expected_proxy):
     page = object()
-    context = SimpleNamespace(pages=[page], close=AsyncMock())
+    context = SimpleNamespace(pages=[page], route=AsyncMock(), close=AsyncMock())
     launch = AsyncMock(return_value=context)
     browsers = Browsers("chrome")
     browsers._playwright = SimpleNamespace(
@@ -549,6 +549,26 @@ async def test_a_429_with_an_http_date_waits_instead_of_failing(tmp_path):
         )
     assert stop.value.outcome == "throttled"
     assert 118 <= stop.value.retry_after <= 120
+
+
+def test_refresh_is_direct_and_refuses_redirects(monkeypatch):
+    url = "https://refresh.example.test/rotate"
+    refresh = Mock(
+        return_value=httpx.Response(
+            302,
+            headers={"location": "https://other.example.test/"},
+            request=httpx.Request("GET", url),
+        )
+    )
+    proxy_client = Mock()
+    monkeypatch.setattr(httpx, "get", refresh)
+    monkeypatch.setattr(httpx, "Client", proxy_client)
+
+    result = check_proxy({"key": "rola", "protocol": "http", "refresh_url": url}, "https://echo.test/")
+
+    refresh.assert_called_once_with(url, timeout=15, trust_env=False, follow_redirects=False)
+    proxy_client.assert_not_called()
+    assert result["result"] == "unreachable"
 
 
 def test_proxy_test_escapes_every_special_character_in_the_password():

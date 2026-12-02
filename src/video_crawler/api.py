@@ -15,6 +15,7 @@ from video_crawler.crawl import CrawlProgress
 from video_crawler.download import DownloadProgress
 from video_crawler.identities import IdentityPool
 from video_crawler.proxycheck import check_proxy, measure_speed
+from video_crawler.routes import proxy_traffic
 from video_crawler.runner import CRAWL_CREATOR, DOWNLOAD_VIDEO, Runner
 from video_crawler.scheduler import Scheduler
 
@@ -81,6 +82,7 @@ def control_api(
             "download": jobs(DOWNLOAD_VIDEO),
             "identities": pool.summary(),
             "leases": len(scheduler.leases),
+            "proxy_traffic": proxy_traffic(),
             "paused_batches": sorted(runner.paused_batches),
             "download_paused_until": (
                 datetime.fromtimestamp(runner.paused_until, UTC).isoformat() if paused else None

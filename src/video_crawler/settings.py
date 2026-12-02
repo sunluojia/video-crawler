@@ -2,7 +2,7 @@
 
 import socket
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     profile_root: Path = Path("profiles")
     """身份的浏览器资料目录。里面有 Cookie，按密码对待，不进仓库。"""
     crawl_policy_enabled: bool = False
+    crawl_require_dynamic_proxy: bool = False
+    crawl_dynamic_fast_mode: bool = False
+    crawl_dynamic_retry_seconds: list[Annotated[int, Field(gt=0)]] = Field(
+        default_factory=lambda: [5, 20], min_length=2, max_length=2
+    )
     crawl_defer_max_seconds: int = Field(default=30, ge=1, le=30)
     crawl_empty_session_hold_seconds: int = Field(default=180, ge=0)
     crawl_warm_recovery_min_seconds: int = Field(
@@ -56,6 +61,7 @@ class Settings(BaseSettings):
         ),
     )
     keep_profile_dirs: bool = False
+    download_forbid_dynamic_proxy: bool = False
     download_slow_bytes: int = Field(default=SLOW_BYTES, gt=0)
     """下载断开阈值，单位是字节每秒。"""
     download_slow_window: float = Field(default=SLOW_WINDOW, gt=0, allow_inf_nan=False)
@@ -74,6 +80,12 @@ class Settings(BaseSettings):
     preextract_frame_count: int = Field(default=6, ge=1, le=1000)
     preextract_audio_segment_seconds: int = Field(default=60, gt=0)
     preextract_concurrency: int = Field(default=4, gt=0)
+    preextract_queue_size: int | None = Field(default=None, gt=0)
+    """等待预抽取的容量（含在途下载的预留），默认 max(8, 预抽取并发数 × 4)。"""
+    deliver_concurrency: int = Field(default=8, gt=0)
+    deliver_queue_size: int = Field(default=16, gt=0)
+    shutdown_grace_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    """退出时等待现有下载、预抽取和投递排空的秒数。"""
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
     chrome_channel: str = "chrome"

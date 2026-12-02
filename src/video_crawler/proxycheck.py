@@ -35,7 +35,9 @@ def check_proxy(item: dict, echo_url: str) -> dict:
         return reply | {"result": "unreachable", "error": "爬取程序暂不支持 SSH 代理"}
     if refresh_url := item.get("refresh_url"):
         try:
-            httpx.get(refresh_url, timeout=15).raise_for_status()
+            httpx.get(
+                refresh_url, timeout=15, trust_env=False, follow_redirects=False
+            ).raise_for_status()
         except httpx.HTTPError as error:
             return reply | {"result": "unreachable", "error": f"刷新出口失败：{error}"}
     protocols = ["socks5", "http"] if item["protocol"] == "auto" else [item["protocol"]]

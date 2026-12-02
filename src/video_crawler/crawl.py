@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from math import ceil
+from time import perf_counter
 from typing import Literal
 
 from patchright.async_api import Error as BrowserError
 from patchright.async_api import Page, Request, Response
 
 from video_crawler import tiktok
-from video_crawler.browser import Browsers, page_data, session_of
+from video_crawler.browser import BrowserLaunchError, Browsers, page_data, session_of
 from video_crawler.errors import Retry, Wait
 from video_crawler.identities import IdentityPool
 from video_crawler.routes import proxy_reachable
@@ -49,9 +50,12 @@ class ListingFailure(Retry):
         reason: str,
         line: str,
         result: Literal["empty_response", "read_failed"] = "read_failed",
+        *,
+        fast_retry: bool = False,
     ) -> None:
         super().__init__(reason, line)
         self.result = result
+        self.fast_retry = fast_retry or result == "empty_response"
 
 
 class _CrawlWait(Wait):
@@ -60,7 +64,22 @@ class _CrawlWait(Wait):
         self.outcome = outcome
 
 
-type ListingPage = tuple[str, bytes] | ListingFailure | _CrawlWait
+@dataclass(frozen=True)
+class ListingResponse:
+    cursor: str
+    content: bytes
+    received_at: float
+
+
+@dataclass
+class ListingMetrics:
+    started_at: float
+    first_valid_list_wait_ms: int | None = None
+    empty_200_count: int = 0
+    retry_count: int = 0
+
+
+type ListingPage = ListingResponse | ListingFailure | _CrawlWait
 
 
 class Crawler:
@@ -99,40 +118,29 @@ class Crawler:
             self._active.pop(task.attempt_id, None)
 
     async def _collect(self, task: ClaimedTask, progress: CrawlProgress) -> dict:
-        hot_profiles_for = getattr(self._browsers, "hot_profiles_for", None)
-        available_for_crawl = getattr(self._pool, "available_for_crawl", None)
-        if hot_profiles_for is not None and available_for_crawl is not None:
-            if not available_for_crawl():
-                self._pool.take(for_listing=True)
-            lease = await self._scheduler.lease(
-                CRAWL, task.task_id, task.avoid, attempt_id=task.attempt_id
-            )
-            hot_paths = hot_profiles_for(lease.route, line=lease.line)
-            preferred = (
-                {
-                    item.id
-                    for item in available_for_crawl()
-                    if self._pool.profile(item).resolve() in hot_paths
-                }
-                if hot_paths
-                else ()
-            )
-            try:
-                identity = self._pool.take(for_listing=True, preferred_ids=preferred)
-            except BaseException:
-                await self._scheduler.release(lease, "normal")
-                raise
-        else:
-            identity = self._pool.take(for_listing=True)
-            try:
-                lease = await self._scheduler.lease(
-                    CRAWL, task.task_id, task.avoid, attempt_id=task.attempt_id
-                )
-            except BaseException:
-                self._pool.give_back(identity)
-                raise
+        if not self._pool.available_for_crawl():
+            self._pool.take(for_listing=True)
+        lease = await self._scheduler.lease(
+            CRAWL, task.task_id, task.avoid, attempt_id=task.attempt_id, purpose="crawl_creator"
+        )
+        hot_paths = self._browsers.hot_profiles_for(lease.route, line=lease.line)
+        preferred = (
+            {
+                item.id
+                for item in self._pool.available_for_crawl()
+                if self._pool.profile(item).resolve() in hot_paths
+            }
+            if hot_paths
+            else ()
+        )
+        try:
+            identity = self._pool.take(for_listing=True, preferred_ids=preferred)
+        except BaseException:
+            await self._scheduler.release(lease, "normal")
+            raise
         progress.stage = "profile"
         outcome, detail, session = "suspect", None, None
+        page_acquired = False
         listing_result: ListingResult | None = None
         retry_after = None
         captured_media: list[tuple[str, list[str]]] = []
@@ -145,6 +153,7 @@ class Crawler:
             async with self._browsers.open_crawl(
                 self._pool.profile(identity), lease.route, line=lease.line
             ) as page:
+                page_acquired = True
                 result = await _read(
                     page,
                     task.body,
@@ -152,11 +161,12 @@ class Crawler:
                     self._pool.note,
                     progress,
                     identity_id=identity.id,
+                    task_retry_count=task.attempts,
                     on_media=remember_media,
                     max_video_height=self._max_video_height,
                 )
                 session = await session_of(page)
-            if session and session.token and captured_media and hasattr(self._media, "share"):
+            if session and session.token and captured_media:
                 await asyncio.to_thread(
                     self._share_media, captured_media, (session.user_agent, session.token)
                 )
@@ -175,15 +185,35 @@ class Crawler:
                 retry_after = int(wait.seconds)
             raise
         except (Retry, BrowserError) as error:
+            if lease.auth_failed:
+                outcome, detail = "auth_failed", "代理认证失败（407）"
+                raise _CrawlWait(60, detail, "auth_failed") from error
             detail = error.reason if isinstance(error, Retry) else f"浏览器出错：{error}"
-            if _proxy_connection_error(detail) and not await proxy_reachable(lease.route):
-                outcome, detail = "proxy_down", "连接代理失败，复查代理端口无响应"
-                raise Wait(60, detail, CRAWL) from error
+            traffic = lease.route.get("_traffic")
+            if _proxy_connection_error(detail):
+                try:
+                    reachable = await proxy_reachable(lease.route)
+                except asyncio.CancelledError:
+                    if traffic is not None and (traffic.tx_bytes or traffic.rx_bytes):
+                        outcome = "normal"
+                    raise
+                if not reachable:
+                    outcome, detail = "proxy_down", "连接代理失败，复查代理端口无响应"
+                    raise Wait(60, detail, CRAWL) from error
+            elif (
+                not page_acquired
+                and isinstance(error, BrowserLaunchError)
+                and not error.proxy_probed
+                and (traffic is None or not (traffic.tx_bytes or traffic.rx_bytes))
+            ):
+                outcome = "unused"
+                raise Retry(detail) from error
             if isinstance(error, ListingFailure):
                 listing_result = error.result
+                error.fast_dynamic_retry = lease.dynamic and error.fast_retry
             if isinstance(error, Retry):
                 raise
-            raise Retry(detail, lease.line) from error
+            raise Retry(detail, lease.line, fast_dynamic_retry=lease.dynamic) from error
         finally:
             if outcome == "suspect" and progress.stage == "listing" and listing_result is None:
                 listing_result = "read_failed"
@@ -212,12 +242,14 @@ async def _read(
     progress: CrawlProgress,
     *,
     identity_id: str,
+    task_retry_count: int,
     on_media: Callable[[str, list[str]], None] | None = None,
     max_video_height: int = MAX_VIDEO_HEIGHT,
 ) -> dict:
     pages: asyncio.Queue[ListingPage] = asyncio.Queue()
     pending: set[asyncio.Task] = set()
     observing = True
+    metrics = ListingMetrics(perf_counter())
 
     async def on_response(response: Response) -> None:
         if not observing or tiktok.ITEM_LIST not in response.url:
@@ -228,15 +260,19 @@ async def _read(
         try:
             reply = await _listing_page(response, line)
             content_bytes = None
-            if isinstance(reply, tuple):
-                content_bytes = len(reply[1])
+            if isinstance(reply, ListingResponse):
+                content_bytes = len(reply.content)
+                if not content_bytes:
+                    metrics.empty_200_count += 1
                 note("list", content_bytes > 0)
             log.info(
                 "listing_response %s",
                 json.dumps(
                     {
                         "identity_id": identity_id,
+                        "task_id": progress.task_id,
                         "line": line,
+                        "proxy_line": line,
                         "status": response.status,
                         "content_bytes": content_bytes,
                     }
@@ -265,7 +301,7 @@ async def _read(
             max_video_height=max_video_height,
         )
         try:
-            works = await _read_listing(page, pages, listing, line, progress)
+            works = await _read_listing(page, pages, listing, line, progress, metrics)
         except ListingFailure as failure:
             if await _needs_login(page):
                 return {"conclusion": "login_required", "profile": profile}
@@ -280,6 +316,21 @@ async def _read(
             for job in pending:
                 job.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+        log.info(
+            "listing_attempt %s",
+            json.dumps(
+                {
+                    "identity_id": identity_id,
+                    "task_id": progress.task_id,
+                    "proxy_line": line,
+                    "stage": progress.stage,
+                    "first_valid_list_wait_ms": metrics.first_valid_list_wait_ms,
+                    "empty_200_count": metrics.empty_200_count,
+                    "retry_count": metrics.retry_count,
+                    "task_retry_count": task_retry_count,
+                }
+            ),
+        )
 
 
 async def _listing_page(response: Response, line: str) -> ListingPage:
@@ -290,11 +341,21 @@ async def _listing_page(response: Response, line: str) -> ListingPage:
     try:
         async with asyncio.timeout(WAIT_PAGE):
             content = await response.body()
-    except BrowserError:
-        return ListingFailure("作品列表正文读取失败", line)
+    except BrowserError as error:
+        detail = str(error).lower()
+        closed = any(
+            message in detail
+            for message in (
+                "context closed",
+                "context has been closed",
+                "context was destroyed",
+                "context or browser has been closed",
+            )
+        )
+        return ListingFailure("作品列表正文读取失败", line, fast_retry=closed)
     except TimeoutError:
-        return ListingFailure("作品列表正文读取超时", line)
-    return tiktok.request_cursor(response.url), content
+        return ListingFailure("作品列表正文读取超时", line, fast_retry=True)
+    return ListingResponse(tiktok.request_cursor(response.url), content, perf_counter())
 
 
 async def _needs_login(page: Page) -> bool:
@@ -324,6 +385,7 @@ async def _read_listing(
     listing: tiktok.Listing,
     line: str,
     progress: CrawlProgress,
+    metrics: ListingMetrics,
 ) -> list[dict]:
     progress.stage = "listing"
     empty_seen = idle = False
@@ -335,20 +397,23 @@ async def _read_listing(
                     reply = await asyncio.wait_for(pages.get(), WAIT_PAGE)
                 except TimeoutError:
                     if idle:
-                        raise ListingFailure("作品列表等待响应超时", line) from None
+                        raise ListingFailure(
+                            "作品列表等待响应超时", line, fast_retry=True
+                        ) from None
                     idle = True
+                    metrics.retry_count += 1
                     await page.mouse.wheel(0, SCROLL)
                     continue
                 idle = False
                 if isinstance(reply, (ListingFailure, _CrawlWait)):
                     raise reply
-                cursor, content = reply
-                if not content:
+                if not reply.content:
                     if empty_seen:
                         raise ListingFailure(
                             "作品列表两次返回空正文（HTTP 200）", line, "empty_response"
                         )
                     empty_seen = True
+                    metrics.retry_count += 1
                     if listing.started:
                         await page.mouse.wheel(0, SCROLL)
                     else:
@@ -356,7 +421,11 @@ async def _read_listing(
                         if response is not None and (wait := _http_wait(response, "达人主页")):
                             raise wait
                     continue
-                if listing.add(cursor, json.loads(content)):
+                if listing.add(reply.cursor, json.loads(reply.content)):
+                    if metrics.first_valid_list_wait_ms is None:
+                        metrics.first_valid_list_wait_ms = round(
+                            (reply.received_at - metrics.started_at) * 1000
+                        )
                     progress.pages_read += 1
                     progress.works_found = listing.candidate_count
                 read += 1
@@ -368,7 +437,9 @@ async def _read_listing(
                     await page.mouse.wheel(0, SCROLL)
         return listing.works()
     except TimeoutError:
-        raise ListingFailure(f"{LIST_SECONDS} 秒内没能确定前 {listing.limit} 条", line) from None
+        raise ListingFailure(
+            f"{LIST_SECONDS} 秒内没能确定前 {listing.limit} 条", line, fast_retry=True
+        ) from None
     except (ValueError, KeyError, TypeError, OverflowError, OSError) as error:
         raise ListingFailure(f"作品列表格式不对：{error!r}", line) from error
 

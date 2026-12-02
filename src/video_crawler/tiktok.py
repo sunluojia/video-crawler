@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from math import inf
 from operator import itemgetter
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from redis import Redis
 from redis.exceptions import RedisError
@@ -29,6 +29,18 @@ HOME = "https://www.tiktok.com/"
 DATA_ID = "__UNIVERSAL_DATA_FOR_REHYDRATION__"
 DATA_SCRIPT = f"document.getElementById('{DATA_ID}')?.textContent"
 ITEM_LIST = "/api/post/item_list/"
+MEDIA_CDN_HOSTS = (
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokv.com",
+    "tiktokv.us",
+    "byteoversea.com",
+    "ibytedtos.com",
+    "muscdn.com",
+)
+_MEDIA_EXTENSIONS = (".mp4", ".m4v", ".webm", ".m3u8", ".mpd", ".m4s", ".ts")
+_MEDIA_PATHS = ("/video/tos/", "/aweme/v1/play/", "/aweme/v1/playwm/")
 USER_GONE = 10221
 """账号不存在或已封禁（statusMsg 为 user banned）。"""
 ITEM_GONE = 10204
@@ -42,9 +54,13 @@ VIDEO_PRIVATE = "视频需关注或为私密视频"
 class VideoUnavailable(LookupError):
     """作品详情已经给出明确的不可用结论。"""
 
+    code: str | None = None
+
 
 class NoPlaybackAddress(VideoUnavailable):
     """服务端返回了目标视频，但未提供播放地址。"""
+
+    code = "restricted_no_play_url"
 
 
 class BlockedVideoPage(ValueError):
@@ -53,6 +69,17 @@ class BlockedVideoPage(ValueError):
 
 _DATA = re.compile(rf'<script id="{DATA_ID}"[^>]*>(.*?)</script>', re.S)
 _RESOLUTION_LABEL = re.compile(r"(?:^|[_-])([1-9][0-9]{2,3})p?(?=$|[_-])", re.IGNORECASE)
+
+
+def is_media_url(url: str) -> bool:
+    address = urlsplit(url)
+    host = (address.hostname or "").rstrip(".")
+    path = unquote(address.path).lower()
+    return (
+        any(host == domain or host.endswith(f".{domain}") for domain in MEDIA_CDN_HOSTS)
+        or path.endswith(_MEDIA_EXTENSIONS)
+        or path.startswith(_MEDIA_PATHS)
+    )
 
 
 def scope(raw: str | None) -> dict | None:

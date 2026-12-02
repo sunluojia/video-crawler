@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 from redis.exceptions import RedisError
 
+from video_crawler.download import DownloadedVideo, Downloader, PreparedTar
 from video_crawler.errors import CRAWL_WAIT_CODES, Gone, Retry, Wait, crawl_identity_hold
 from video_crawler.scheduler import DOWNLOAD, ClaimedTask, Scheduler
 from video_crawler.settings import Settings
@@ -26,6 +27,8 @@ BACKOFF = (60, 300)
 LIMITS = {CRAWL_CREATOR: 120, DOWNLOAD_VIDEO: 600}
 PAUSE_AFTER, MAX_PAUSE = 5, 600
 CLAIM_RETRY_DELAY, MAX_CLAIM_PAUSE = 5, 15
+MAX_ACTIVE_ATTEMPTS = 400  # Keep headroom below the scheduler's 500-attempt heartbeat limit.
+SHUTDOWN_CANCEL_SECONDS = 2.0
 type Jobs = dict[str, tuple[ClaimedTask, asyncio.Task[None]]]
 
 
@@ -41,17 +44,41 @@ class Runner:
         cached_download: Callable[[str | None], bool] | None = None,
         available_crawl_identities: Callable[[], int] | None = None,
         settings: Settings | None = None,
+        downloader: Downloader | None = None,
     ) -> None:
         self._scheduler, self._attempts, self._publish = scheduler, attempts, publish
         self._available_identities = available_identities
         self._available_crawl_identities = available_crawl_identities
         self._crawl_policy = bool(settings and settings.crawl_policy_enabled)
         self._crawl_defer_max = settings.crawl_defer_max_seconds if settings else 30
+        self._crawl_dynamic_backoff = (
+            settings.crawl_dynamic_retry_seconds
+            if settings and settings.crawl_dynamic_fast_mode
+            else BACKOFF
+        )
         self._crawl_pause = (0.0, "")
         self._cached_download = cached_download
         self.slots = slots.copy()
         """每类并发由心跳下发，调小时进行中的做完为止。"""
         self.running: Jobs = {}
+        self._processing: Jobs = {}
+        self._downloader = downloader
+        self._preextract_slots = None
+        self._processing_deadlines: dict[asyncio.Task, asyncio.Timeout] = {}
+        self._preextract_queue_size = 0
+        self._preextract_pending = self._preextract_running = 0
+        self._deliver_slots = self._deliver_capacity = None
+        self._deliver_reserved = 0
+        if downloader is not None and settings and settings.preextract_media:
+            self._preextract_slots = asyncio.Semaphore(settings.preextract_concurrency)
+            self._preextract_queue_size = settings.preextract_queue_size or max(
+                8, settings.preextract_concurrency * 4
+            )
+            self._deliver_slots = asyncio.Semaphore(settings.deliver_concurrency)
+            self._deliver_capacity = asyncio.Semaphore(
+                settings.deliver_concurrency + settings.deliver_queue_size
+            )
+        self._claiming = True
         self._returning: Jobs = {}
         self._stopping: set[asyncio.Task] = set()
         self.paused_batches: set[str] = set()
@@ -66,15 +93,16 @@ class Runner:
         self._wake.set()
 
     async def run(self) -> None:
-        while True:
+        while self._claiming:
             self._wake.clear()
             try:
                 await self._fill()
             except httpx.HTTPError as error:
                 self._pause_claims(CLAIM_RETRY_DELAY)
                 log.warning("认领任务失败，稍后重试：%s", error)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), 1)
+            if self._claiming:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), 1)
 
     def busy(self, kind: str) -> int:
         return sum(task.kind == kind for task, _ in self.running.values())
@@ -82,13 +110,17 @@ class Runner:
     def attempt_ids(self) -> set[str]:
         return {
             attempt_id
-            for jobs in (self.running, self._returning)
+            for jobs in (self.running, self._processing, self._returning)
             for attempt_id, (_, job) in jobs.items()
             if not job.done() and job not in self._stopping
         }
 
     def jobs(self) -> list[asyncio.Task[None]]:
-        return [job for jobs in (self.running, self._returning) for _, job in jobs.values()]
+        return [
+            job
+            for jobs in (self.running, self._processing, self._returning)
+            for _, job in jobs.values()
+        ]
 
     def stop(self) -> list[asyncio.Task[None]]:
         jobs = self.jobs()
@@ -96,9 +128,49 @@ class Runner:
             self._stop(job)
         return jobs
 
+    def stop_claiming(self) -> None:
+        self._claiming = False
+        self.wake()
+
+    async def shutdown(self, claim_loop: asyncio.Task[None], timeout: float) -> None:
+        self.stop_claiming()
+        for task, job in self.running.values():
+            if task.kind == CRAWL_CREATOR:
+                self._stop(job)
+        try:
+            async with asyncio.timeout(timeout):
+                # Allow the active claim response to arrive so we can return late claims.
+                await asyncio.gather(asyncio.shield(claim_loop), return_exceptions=True)
+                # Already-claimed downloads use the same task across handoff and reporting.
+                if jobs := self.jobs():
+                    await asyncio.wait(jobs)
+        except TimeoutError:
+            log.warning("等待下载、预抽取和投递排空超时，取消剩余尝试")
+        finally:
+            claim_loop.cancel()
+            _, pending = await asyncio.wait(
+                [claim_loop, *self.stop()], timeout=SHUTDOWN_CANCEL_SECONDS
+            )
+            if pending:
+                log.warning("取消后仍有 %s 个任务未完成清理，继续退出", len(pending))
+
+    def preextract_status(self) -> dict[str, int] | None:
+        if self._preextract_slots is None:
+            return None
+        return {"pending": self._preextract_pending, "running": self._preextract_running}
+
     def _capacity(self) -> dict[str, int]:
         downloads = self.busy(DOWNLOAD_VIDEO)
         download_slots = self.slots.get(DOWNLOAD_VIDEO, 0) - downloads
+        if self._preextract_slots is not None:
+            # Reserve a preextract queue place before claim. Separate worker/delivery slots
+            # free those places; attempts reporting failures still occupy one until finished.
+            waiting_or_reporting = (
+                len(self._processing) - self._preextract_running - self._deliver_reserved
+            )
+            download_slots = min(
+                download_slots, self._preextract_queue_size - downloads - waiting_or_reporting
+            )
         if self.paused_until > time.time():
             download_slots = 0
         elif self._streak >= PAUSE_AFTER:
@@ -108,8 +180,13 @@ class Runner:
             DOWNLOAD_VIDEO: max(download_slots, 0),
         }
 
+    def _active_budget(self) -> int:
+        active = len(self.running) + len(self._processing) + len(self._returning)
+        return max(MAX_ACTIVE_ATTEMPTS - active, 0)
+
     def _claim_capacity(self) -> dict[str, int]:
-        capacity = self._capacity()
+        budget = self._active_budget()
+        capacity = {kind: min(slots, budget) for kind, slots in self._capacity().items()}
         now = time.monotonic()
         for kind, until in self._claim_pause_until.items():
             if until > now:
@@ -176,6 +253,23 @@ class Runner:
                 await self._claim({CRAWL_CREATOR: slots})
 
     async def _claim(self, kinds: dict[str, int]) -> Counter[str]:
+        if kinds.get(DOWNLOAD_VIDEO) and self._downloader is not None:
+            material_ready = await self._downloader.material_capacity_available()
+            capacity = self._claim_capacity()
+            if not material_ready:
+                capacity[DOWNLOAD_VIDEO] = 0
+            kinds = {
+                kind: min(slots, capacity[kind]) for kind, slots in kinds.items() if capacity[kind]
+            }
+        remaining = self._active_budget()
+        request = {}
+        for kind, slots in kinds.items():
+            if grant := min(slots, remaining):
+                request[kind] = grant
+                remaining -= grant
+        if not self._claiming or not request:
+            return Counter()
+        kinds = request
         controls: set[tuple[str, str]] = set()
         self._claim_controls = controls
         try:
@@ -192,9 +286,15 @@ class Runner:
         can_prepare = available > 0
         counts = Counter(task.kind for task in claimed)
         for task in claimed:
-            if task.attempt_id in self.running or task.attempt_id in self._returning:
+            if any(
+                task.attempt_id in jobs
+                for jobs in (self.running, self._processing, self._returning)
+            ):
                 continue
             if ("batch", task.batch_id) in controls or ("task", task.task_id) in controls:
+                continue
+            if not self._claiming:
+                self._return(task, "本机正在退出")
                 continue
             if task.kind == CRAWL_CREATOR:
                 if ("pause", task.batch_id) in controls:
@@ -224,9 +324,10 @@ class Runner:
                     self._pause_claims(CLAIM_RETRY_DELAY)
                 self._return(task, "本机身份或执行名额已变更")
                 continue
-            for previous, job in self.running.values():
-                if previous.task_id == task.task_id:
-                    self._stop(job)
+            for jobs in (self.running, self._processing):
+                for previous, job in jobs.values():
+                    if previous.task_id == task.task_id:
+                        self._stop(job)
             job = asyncio.create_task(self.attempt(task))
             self.running[task.attempt_id] = task, job
             job.add_done_callback(partial(self._finished, self.running, task))
@@ -243,6 +344,8 @@ class Runner:
 
     def _finished(self, jobs: Jobs, task: ClaimedTask, job: asyncio.Task[None]) -> None:
         jobs.pop(task.attempt_id, None)
+        if jobs is self.running:
+            self._processing.pop(task.attempt_id, None)
         self._stopping.discard(job)
         self.wake()
         if not job.cancelled() and (error := job.exception()):
@@ -254,12 +357,16 @@ class Runner:
         self._stopping.add(job)
         # 超时清理或另一条撤销已在进行时，避免第二次取消打断资源清理。
         if not job.cancelling():
+            if deadline := self._processing_deadlines.get(job):
+                deadline.reschedule(None)
             job.cancel()
         return True
 
     def revoke(self, attempt_ids: Iterable[str]) -> None:
         for attempt_id in attempt_ids:
-            for jobs in (self.running, self._returning):
+            if self._scheduler.is_finalizing(attempt_id):
+                continue
+            for jobs in (self.running, self._processing, self._returning):
                 if attempt_id in jobs:
                     self._stop(jobs[attempt_id][1])
 
@@ -285,7 +392,7 @@ class Runner:
                 self._claim_controls.add(("batch", batch_id))
             if task_id is not None:
                 self._claim_controls.add(("task", task_id))
-        for jobs in (self.running, self._returning):
+        for jobs in (self.running, self._processing, self._returning):
             for task, job in jobs.values():
                 if task.batch_id == batch_id or task.task_id == task_id:
                     self._stop(job)
@@ -300,7 +407,15 @@ class Runner:
     async def _execute(self, task: ClaimedTask) -> dict | None:
         try:
             async with asyncio.timeout(LIMITS[task.kind]):
-                fields = await self._attempts[task.kind](task)
+                if self._preextract_slots is not None and task.kind == DOWNLOAD_VIDEO:
+                    assert self._downloader is not None
+                    video = await self._downloader.download(task)
+                    fields = None
+                else:
+                    video = None
+                    fields = await self._attempts[task.kind](task)
+            if video is not None:
+                await self._process_download(task, video)
         except Exception as error:
             if asyncio.current_task() in self._stopping:
                 raise asyncio.CancelledError from error
@@ -318,13 +433,57 @@ class Runner:
                 return None
             if isinstance(error, Gone):
                 log.info("%s %s 结束：%s", task.kind, task.task_id, error)
-                return self._failure_event(task, str(error))
+                return self._failure_event(task, str(error), error_code=error.code)
             return await self._retry(task, error)
         if asyncio.current_task() in self._stopping:
             raise asyncio.CancelledError
         log.info("%s %s 完成", task.kind, task.task_id)
         self._count(task, ok=True)
         return self._event(task, "crawled", **fields) if fields is not None else None
+
+    async def _process_download(self, task: ClaimedTask, video: DownloadedVideo) -> None:
+        assert self._preextract_slots is not None and self._downloader is not None
+        assert self._deliver_capacity is not None and self._deliver_slots is not None
+        # Keep the same attempt alive in heartbeats while queued, working, or reporting a failure.
+        _, job = self._processing[task.attempt_id] = self.running.pop(task.attempt_id)
+        deadline = self._processing_deadlines[job] = asyncio.timeout(None)
+        loop = asyncio.get_running_loop()
+        self._preextract_pending += 1
+        self.wake()
+        pending, reserved = True, False
+        bundle: PreparedTar | None = None
+        try:
+            async with deadline:
+                async with self._preextract_slots:
+                    pending = False
+                    self._preextract_pending -= 1
+                    self._preextract_running += 1
+                    self.wake()
+                    try:
+                        deadline.reschedule(loop.time() + LIMITS[DOWNLOAD_VIDEO])
+                        bundle = await self._downloader.preextract(task, video)
+                    finally:
+                        self._preextract_running -= 1
+                        self.wake()
+                deadline.reschedule(None)
+                await self._deliver_capacity.acquire()
+                reserved = True
+                self._deliver_reserved += 1
+                self.wake()
+                async with self._deliver_slots:
+                    deadline.reschedule(loop.time() + LIMITS[DOWNLOAD_VIDEO])
+                    await self._downloader.deliver(task, bundle)
+        finally:
+            del self._processing_deadlines[job]
+            if pending:
+                self._preextract_pending -= 1
+            if reserved:
+                self._deliver_reserved -= 1
+                self._deliver_capacity.release()
+            if bundle is not None:
+                bundle.cleanup()
+            video.cleanup()
+            self.wake()
 
     async def _retry(self, task: ClaimedTask, error: Exception) -> dict | None:
         line = None
@@ -342,7 +501,12 @@ class Runner:
             profile = error.profile if isinstance(error, Retry) else None
             summary = "；".join([*task.history, f"第 {attempts} 次：{reason}"])
             return self._failure_event(task, summary, profile)
-        delay = BACKOFF[attempts - 1] * random.uniform(0.8, 1.2)
+        backoff = (
+            self._crawl_dynamic_backoff
+            if task.kind == CRAWL_CREATOR and isinstance(error, Retry) and error.fast_dynamic_retry
+            else BACKOFF
+        )
+        delay = backoff[attempts - 1] * random.uniform(0.8, 1.2)
         await self._defer(task, delay, reason, consume_attempt=True, avoid_line=line)
         return None
 
@@ -404,10 +568,17 @@ class Runner:
             **fields,
         }
 
-    def _failure_event(self, task: ClaimedTask, reason: str, profile: dict | None = None) -> dict:
+    def _failure_event(
+        self,
+        task: ClaimedTask,
+        reason: str,
+        profile: dict | None = None,
+        *,
+        error_code: str | None = None,
+    ) -> dict:
         if task.kind == CRAWL_CREATOR:
             return self._event(task, "crawled", conclusion="failed", reason=reason, profile=profile)
-        return self._event(task, "download_failed", reason=reason)
+        return self._event(task, "download_failed", reason=reason, error_code=error_code)
 
     def _count(self, task: ClaimedTask, ok: bool) -> None:
         if task.kind != DOWNLOAD_VIDEO:

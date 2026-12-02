@@ -7,12 +7,71 @@ HTTP 请求（curl_cffi、httpx）直接连代理，域名交给代理解析（s
 
 import asyncio
 import contextlib
+import logging
 from base64 import b64encode
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from urllib.parse import SplitResult, quote, unquote, urlsplit
 
 from video_crawler.errors import Retry
+
+log = logging.getLogger(__name__)
+_proxy_traffic: dict[str, dict[str, int]] = {}
+
+
+def proxy_traffic() -> dict[str, dict[str, int]]:
+    return {purpose: totals.copy() for purpose, totals in _proxy_traffic.items()}
+
+
+@dataclass
+class RelayTraffic:
+    line: str
+    purpose: str
+    dynamic: bool
+    closed: bool = False
+    auth_failed: bool = False
+    tx_bytes: int = 0
+    rx_bytes: int = 0
+    connections: set[asyncio.Task] = field(default_factory=set)
+    _totals: dict[str, int] | None = field(default=None, init=False, repr=False)
+
+    def start(self) -> None:
+        if self._totals is None:
+            mode = "dynamic" if self.dynamic else "static"
+            self._totals = _proxy_traffic.setdefault(
+                f"{self.purpose}.{mode}",
+                {"tx_bytes": 0, "rx_bytes": 0, "total_bytes": 0, "leases": 0},
+            )
+            self._totals["leases"] += 1
+
+    def forwarded(self, size: int, *, outgoing: bool) -> None:
+        assert self._totals is not None
+        if outgoing:
+            self.tx_bytes += size
+            self._totals["tx_bytes"] += size
+        else:
+            self.rx_bytes += size
+            self._totals["rx_bytes"] += size
+        self._totals["total_bytes"] += size
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        for task in self.connections:
+            task.cancel()
+        if self._totals is None:
+            return
+        log.info(
+            "proxy_traffic line_id=%s purpose=%s dynamic=%s tx_bytes=%s rx_bytes=%s total_bytes=%s",
+            self.line,
+            self.purpose,
+            self.dynamic,
+            self.tx_bytes,
+            self.rx_bytes,
+            self.tx_bytes + self.rx_bytes,
+        )
 
 
 async def proxy_url(route: dict) -> str | None:
@@ -75,11 +134,28 @@ async def browser_proxy(route: dict) -> AsyncIterator[dict | None]:
     connections: set[asyncio.Task] = set()
 
     def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.create_task(_forward(upstream, reader, writer))
+        # A hot Chrome can reuse the listener, but each tunnel belongs to its current lease.
+        traffic: RelayTraffic | None = route.get("_traffic")
+        if traffic is not None and traffic.closed:
+            writer.close()
+            return
+        task = asyncio.create_task(_forward(upstream, reader, writer, traffic))
         connections.add(task)
-        task.add_done_callback(connections.discard)
+        if traffic is not None:
+            traffic.start()
+            traffic.connections.add(task)
+
+        def finished(job: asyncio.Task) -> None:
+            connections.discard(job)
+            if traffic is not None:
+                traffic.connections.discard(job)
+            writer.close()
+
+        task.add_done_callback(finished)
 
     server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    if (traffic := route.get("_traffic")) is not None:
+        traffic.start()
     try:
         yield {"server": f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"}
     finally:
@@ -89,30 +165,83 @@ async def browser_proxy(route: dict) -> AsyncIterator[dict | None]:
         await asyncio.gather(*connections, return_exceptions=True)
 
 
+class _ProxyAuthFailed(ConnectionError):
+    pass
+
+
 async def _forward(
-    upstream: SplitResult, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    upstream: SplitResult,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    traffic: RelayTraffic | None,
 ) -> None:
-    """只转发 CONNECT：浏览器访问的都是 https。结束或被取消时两头的连接都关掉。"""
-    with contextlib.closing(writer):
+    """Relay CONNECT tunnels and single plain HTTP proxy exchanges."""
+    socks = upstream.scheme.startswith("socks5")
+    with contextlib.closing(writer), contextlib.suppress(OSError):
         try:
-            method, target, _ = (await reader.readuntil(b"\r\n\r\n")).split(b" ", 2)
-            if method != b"CONNECT":
-                raise ConnectionError("只转发 CONNECT")
-            host, _, port = target.decode().rpartition(":")
-            remote_reader, remote_writer = await _dial(upstream, host.strip("[]"), int(port))
+            head = await reader.readuntil(b"\r\n\r\n")
+            request_line, *headers = head[:-4].split(b"\r\n")
+            method, target, version = request_line.split(b" ", 2)
+            if method == b"CONNECT":
+                host, _, port = target.decode().rpartition(":")
+                remote_reader, remote_writer = await _dial(upstream, host.strip("[]"), int(port))
+                request = None
+            else:
+                url = urlsplit(target)
+                if url.scheme != b"http" or url.hostname is None:
+                    raise ValueError("Expected an absolute HTTP proxy request target")
+                if socks:
+                    target = url.path or b"/"
+                    if url.query:
+                        target += b"?" + url.query
+                headers = [
+                    header
+                    for header in headers
+                    if header.partition(b":")[0].strip().lower()
+                    not in (b"proxy-authorization", b"proxy-connection", b"connection")
+                ]
+                headers.append(b"Connection: close")
+                if not socks:
+                    headers.append(_proxy_authorization(upstream))
+                request = b"\r\n".join([b" ".join((method, target, version)), *headers, b"", b""])
+                if socks:
+                    remote_reader, remote_writer = await _dial(
+                        upstream, url.hostname.decode(), url.port or 80
+                    )
+                else:
+                    remote_reader, remote_writer = await _open_upstream(upstream)
+        except _ProxyAuthFailed:
+            if traffic is not None:
+                traffic.auth_failed = True
+            writer.write(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            return
         except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
             return
         with contextlib.closing(remote_writer):
-            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            await asyncio.gather(_pipe(reader, remote_writer), _pipe(remote_reader, writer))
+            if request is None:
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                response = _pipe(remote_reader, writer, traffic, outgoing=False)
+            else:
+                await _write(remote_writer, request, traffic, outgoing=True)
+                response = _http_response(remote_reader, writer, traffic, proxy=not socks)
+            await asyncio.gather(_pipe(reader, remote_writer, traffic, outgoing=True), response)
+
+
+async def _open_upstream(
+    upstream: SplitResult,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.open_connection(
+        upstream.hostname, upstream.port, ssl=upstream.scheme == "https" or None
+    )
 
 
 async def _dial(upstream: SplitResult, host: str, port: int):
     """经带口令的上游代理连到目标；握手没成（包括被取消）就关掉这条上游连接。"""
-    reader, writer = await asyncio.open_connection(
-        upstream.hostname, upstream.port, ssl=upstream.scheme == "https" or None
-    )
+    reader, writer = await _open_upstream(upstream)
     try:
         await _handshake(upstream, host, port, reader, writer)
     except BaseException:
@@ -128,8 +257,8 @@ async def _handshake(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
 ) -> None:
-    user, password = unquote(upstream.username or ""), unquote(upstream.password or "")
     if upstream.scheme.startswith("socks5"):
+        user, password = unquote(upstream.username or ""), unquote(upstream.password or "")
         writer.write(b"\x05\x01\x02")
         if (await reader.readexactly(2))[1] != 2:
             raise ConnectionError("SOCKS5 代理不接受口令认证")
@@ -145,19 +274,75 @@ async def _handshake(
         length = {1: 4, 4: 16}.get(reply[3]) or (await reader.readexactly(1))[0]
         await reader.readexactly(length + 2)
         return
-    token = b64encode(f"{user}:{password}".encode()).decode()
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     writer.write(
-        f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
-        f"Proxy-Authorization: Basic {token}\r\n\r\n".encode()
+        f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n".encode()
+        + _proxy_authorization(upstream)
+        + b"\r\n\r\n"
     )
-    status = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0]
-    if status.split(b" ")[1:2] != [b"200"]:
-        raise ConnectionError(status.decode(errors="replace"))
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    status = _http_status(head)
+    if status == 407:
+        raise _ProxyAuthFailed
+    if status != 200:
+        raise ConnectionError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    with contextlib.suppress(OSError):
+def _proxy_authorization(upstream: SplitResult) -> bytes:
+    user, password = unquote(upstream.username or ""), unquote(upstream.password or "")
+    token = b64encode(f"{user}:{password}".encode())
+    return b"Proxy-Authorization: Basic " + token
+
+
+def _http_status(head: bytes) -> int:
+    _, status, *_ = head.split(b"\r\n", 1)[0].split(maxsplit=2)
+    return int(status)
+
+
+async def _http_response(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    traffic: RelayTraffic | None,
+    *,
+    proxy: bool,
+) -> None:
+    with contextlib.closing(writer), contextlib.suppress(
+        OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError
+    ):
+        while True:
+            head = await reader.readuntil(b"\r\n\r\n")
+            status = _http_status(head)
+            if status == 407 and proxy and traffic is not None:
+                traffic.auth_failed = True
+            await _write(writer, head, traffic, outgoing=False)
+            if status >= 200 or status == 101:
+                break
+        await _pipe(reader, writer, traffic, outgoing=False)
+
+
+async def _write(
+    writer: asyncio.StreamWriter,
+    chunk: bytes,
+    traffic: RelayTraffic | None,
+    *,
+    outgoing: bool,
+) -> None:
+    writer.write(chunk)
+    await writer.drain()
+    if traffic is not None:
+        traffic.forwarded(len(chunk), outgoing=outgoing)
+
+
+async def _pipe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    traffic: RelayTraffic | None,
+    *,
+    outgoing: bool,
+) -> None:
+    with contextlib.closing(writer), contextlib.suppress(OSError):
         while chunk := await reader.read(65536):
-            writer.write(chunk)
-            await writer.drain()
-    writer.close()
+            if writer.is_closing() or (traffic is not None and traffic.closed):
+                break
+            await _write(writer, chunk, traffic, outgoing=outgoing)

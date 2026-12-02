@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -74,6 +75,7 @@ class Identity:
     """列表冷却的单调时钟截止。高失败身份预热成功后清掉截止，等待一次复验。"""
     listing_probe: bool = False
     """本次借用用于列表复验。"""
+    warm_retry_count: int = 0
 
     @property
     def listing_healthy(self) -> bool:
@@ -594,7 +596,10 @@ class IdentityPool:
             item.listing_refresh_at is None and self._usable_session(item, session_now)
             for item in self.identities.values()
         )
-        lease = await self._scheduler.lease(CRAWL, avoid=self._avoid, warm_bootstrap=bootstrap)
+        lease = await self._scheduler.lease(
+            CRAWL, avoid=self._avoid, purpose="warm", warm_bootstrap=bootstrap
+        )
+        warm_started_at = time.monotonic()
         session, detail = None, "预热没拿到 tt_chain_token"
         started = skipped = False
         try:
@@ -622,7 +627,22 @@ class IdentityPool:
             if started:
                 self._active_warms -= 1
             ok = bool(session and session.token)
+            log.info(
+                "identity_warm %s",
+                json.dumps(
+                    {
+                        "identity_id": identity.id,
+                        "task_id": None,  # 后台预热只绑定线路租约，不属于采集任务。
+                        "lease_id": lease.id,
+                        "proxy_line": lease.line,
+                        "warm_elapsed_ms": round((time.monotonic() - warm_started_at) * 1000),
+                        "retry_count": identity.warm_retry_count,
+                        "outcome": "skipped" if skipped else "ok" if ok else "failed",
+                    }
+                ),
+            )
             if not skipped:
+                identity.warm_retry_count = 0 if ok else identity.warm_retry_count + 1
                 self.note("warm", ok)
             await self._scheduler.release(
                 lease, "normal" if ok or skipped else "suspect", None if ok or skipped else detail

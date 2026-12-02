@@ -58,6 +58,75 @@ async def test_upload_closes_file_when_transport_stops_reading(tmp_path, monkeyp
         path.unlink()
 
 
+@pytest.mark.parametrize(
+    ("use", "purpose", "kind", "dynamic", "accepted"),
+    [
+        (DOWNLOAD, "download_video", "direct", False, False),
+        (DOWNLOAD, "download_video", "proxy", True, False),
+        (DOWNLOAD, "download_video", "proxy", False, True),
+        (DOWNLOAD, "download_video", "local_port", False, True),
+        (CRAWL, "crawl_creator", "direct", False, False),
+        (CRAWL, "crawl_creator", "local_port", False, False),
+        (CRAWL, "crawl_creator", "proxy", False, False),
+        (CRAWL, "crawl_creator", "proxy", True, True),
+        (CRAWL, "warm", "proxy", False, False),
+        (CRAWL, "warm", "proxy", True, True),
+        (CRAWL, "download_video", "proxy", False, False),
+    ],
+)
+async def test_lease_enforces_route_policy_before_returning_or_tracking_traffic(
+    use, purpose, kind, dynamic, accepted
+):
+    settings = Settings(
+        service_token="test", crawl_require_dynamic_proxy=True, download_forbid_dynamic_proxy=True
+    )
+    scheduler = Scheduler(settings)
+    await scheduler._http.aclose()
+    lease_id = str(uuid4())
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path == "/api/proxy-leases":
+            return httpx.Response(
+                200,
+                json={
+                    "lease": {
+                        "lease_id": lease_id,
+                        "line": "line",
+                        "route": {"kind": kind, "dynamic": dynamic, "username": "proxy-user"},
+                    }
+                },
+            )
+        assert request.url.path == f"/api/proxy-leases/{lease_id}/release"
+        assert json.loads(request.content) == {
+            "outcome": "unused", "detail": None, "retry_after": None
+        }
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(
+        base_url=settings.scheduler_url, transport=httpx.MockTransport(respond)
+    ) as client:
+        scheduler._http = client
+        if accepted:
+            lease = await scheduler.lease(use, purpose=purpose)
+            assert (lease.id, lease.route["kind"], lease.dynamic) == (lease_id, kind, dynamic)
+            assert ("_traffic" in lease.route) is (kind == "proxy")
+            assert scheduler.leases == {lease_id}
+            assert len(requests) == 1
+        else:
+            flag = (
+                "VC_DOWNLOAD_FORBID_DYNAMIC_PROXY"
+                if use == DOWNLOAD
+                else "VC_CRAWL_REQUIRE_DYNAMIC_PROXY"
+            )
+            with pytest.raises(Wait, match=flag) as wait:
+                await scheduler.lease(use, purpose=purpose)
+            assert (wait.value.seconds, wait.value.use) == (30, use)
+            assert not scheduler.leases
+            assert len(requests) == 2
+
+
 async def test_scheduler_claim_defer_leases_heartbeat_and_upload_share_executor_identity(tmp_path):
     task_id, attempt_id, batch_id, lease_id = (str(uuid4()) for _ in range(4))
     settings = Settings(instance_id="crawler-test", service_token="t" * 16)
@@ -99,7 +168,7 @@ async def test_scheduler_claim_defer_leases_heartbeat_and_upload_share_executor_
                         "lease": {
                             "lease_id": lease_id,
                             "line": "hk",
-                            "route": {"kind": "direct"},
+                            "route": {"kind": "direct", "dynamic": False},
                         }
                     },
                 )
@@ -120,8 +189,10 @@ async def test_scheduler_claim_defer_leases_heartbeat_and_upload_share_executor_
     try:
         [task] = await scheduler.claim({"download_video": 1})
         assert task == ClaimedTask(**wire_task) and task.batch_id == batch_id
-        await scheduler.lease(CRAWL)
-        await scheduler.lease(DOWNLOAD, task.task_id, task.avoid, attempt_id=task.attempt_id)
+        assert not (await scheduler.lease(CRAWL, purpose="warm")).dynamic
+        await scheduler.lease(
+            DOWNLOAD, task.task_id, task.avoid, attempt_id=task.attempt_id, purpose="download_video"
+        )
         reply = await scheduler.register("http://crawler", "test", {}, {task.attempt_id})
         assert reply["revoked_attempts"] == [attempt_id]
         assert await scheduler.upload(task, path, digest) == 204

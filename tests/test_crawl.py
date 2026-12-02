@@ -259,7 +259,9 @@ async def test_routine_crawl_uses_two_http_requests_and_reports_live_progress(
     [message] = caplog.messages
     assert json.loads(message.removeprefix("listing_response ")) == {
         "identity_id": attempt.identity.id,
+        "task_id": request.task_id,
         "line": attempt.lease.line,
+        "proxy_line": attempt.lease.line,
         "status": 200,
         "content_bytes": len(response.body),
     }
@@ -267,7 +269,11 @@ async def test_routine_crawl_uses_two_http_requests_and_reports_live_progress(
     attempt.browsers.open_crawl.assert_not_called()
     attempt.pool.take.assert_called_once_with(for_listing=True)
     attempt.scheduler.lease.assert_awaited_once_with(
-        CRAWL, request.task_id, request.avoid, attempt_id=request.attempt_id
+        CRAWL,
+        request.task_id,
+        request.avoid,
+        attempt_id=request.attempt_id,
+        purpose="crawl_creator",
     )
     attempt.scheduler.release.assert_awaited_once_with(
         attempt.lease, "normal", None, None, listing_result="complete"

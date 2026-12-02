@@ -1,27 +1,36 @@
 """从中心按需认领、归还重试、续租和撤销尝试。"""
 
 import asyncio
+import hashlib
+import shutil
+import signal
+import sys
+import tarfile
 import time
 from dataclasses import replace
 from functools import partial
+from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 from uuid import uuid4
 
 import httpx
 import pytest
+import uvicorn
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from video_crawler import download, materials, preextract, tiktok
 from video_crawler import runner as runner_module
-from video_crawler import tiktok
 from video_crawler.api import control_api
 from video_crawler.browser import Browsers, Session
 from video_crawler.download import Downloader
 from video_crawler.errors import Gone, Retry, Wait
 from video_crawler.identities import Identity, IdentityPool
-from video_crawler.main import heartbeat, publish_event
+from video_crawler.main import CrawlerServer, heartbeat, publish_event
+from video_crawler.materials import SharedMaterials
+from video_crawler.preextract import Bundle
 from video_crawler.runner import CRAWL_CREATOR, DOWNLOAD_VIDEO, Runner
-from video_crawler.scheduler import CRAWL, DOWNLOAD, ClaimedTask, Lease
+from video_crawler.scheduler import CRAWL, DOWNLOAD, ClaimedTask, Lease, Scheduler
 from video_crawler.settings import Settings
 
 SLOTS = {CRAWL_CREATOR: 2, DOWNLOAD_VIDEO: 4}
@@ -58,6 +67,7 @@ def server(*tasks) -> SimpleNamespace:
         session_id=uuid4(),
         claim=AsyncMock(side_effect=claim),
         defer=AsyncMock(),
+        is_finalizing=lambda _: False,
         leases=set(),
     )
 
@@ -496,7 +506,9 @@ async def test_runner_pipelines_more_transfers_than_identities_and_allows_crawl(
         *(task(CRAWL_CREATOR, f"crawl-{i}") for i in range(2)),
         *(task(DOWNLOAD_VIDEO, f"download-{i}") for i in range(4)),
     )
-    scheduler.lease = AsyncMock(return_value=Lease("lease", "route", {"kind": "direct"}))
+    scheduler.lease = AsyncMock(
+        return_value=Lease("lease", "route", {"kind": "direct", "dynamic": False})
+    )
     scheduler.release = AsyncMock()
     scheduler.upload = AsyncMock(return_value=204)
     browsers = Browsers("chrome")
@@ -597,6 +609,57 @@ async def test_available_cache_lets_runner_claim_with_no_idle_identity():
     scheduler.defer.assert_awaited_once_with(
         uncached.attempt_id, 1, "本机身份或执行名额已变更", False, None
     )
+
+
+@pytest.mark.parametrize("terminal", ["video", "video-ready", "defer"])
+async def test_heartbeat_revocation_does_not_interrupt_an_in_flight_final_request(
+    tmp_path, terminal
+):
+    active = task()
+    settings = Settings(service_token=TOKEN)
+    scheduler = Scheduler(settings)
+    await scheduler._http.aclose()
+    committed, respond = asyncio.Event(), asyncio.Event()
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"video")
+
+    async def wire(request):
+        if request.url.path.startswith("/api/crawler-services/"):
+            assert committed.is_set() and not respond.is_set()
+            return httpx.Response(200, json={"revoked_attempts": [active.attempt_id]})
+        assert request.url.path.endswith(f"/{terminal}")
+        committed.set()
+        await respond.wait()
+        return httpx.Response(204)
+
+    async def handler(entry):
+        if terminal == "defer":
+            raise Wait(30, "稍后重试", DOWNLOAD)
+        if terminal == "video-ready":
+            assert await scheduler.video_ready(entry, 5, "digest") == 204
+        else:
+            assert await scheduler.upload(entry, path, "digest") == 204
+
+    async with httpx.AsyncClient(
+        base_url=settings.scheduler_url, transport=httpx.MockTransport(wire)
+    ) as client:
+        scheduler._http = client
+        runner = run_with(scheduler, handler)
+        runner._streak = 1
+        job = asyncio.create_task(runner.attempt(active))
+        runner.running[active.attempt_id] = active, job
+        try:
+            async with asyncio.timeout(3):
+                await committed.wait()
+                reply = await scheduler.register("http://crawler", "test", {}, runner.attempt_ids())
+                runner.revoke(reply["revoked_attempts"])
+                assert not job.cancelling()
+                respond.set()
+                await job
+        finally:
+            await cancel_jobs(runner)
+    assert not scheduler.is_finalizing(active.attempt_id)
+    assert runner._streak == (1 if terminal == "defer" else 0)
 
 
 async def test_heartbeat_changes_slots_and_cancels_the_revoked_attempt():
@@ -896,3 +959,773 @@ async def test_the_chrome_limit_can_grow_while_running():
         assert not waiting.done()
         await browsers.resize(2)
         await asyncio.wait_for(waiting, 1)
+
+
+@pytest.fixture
+def pipeline(tmp_path, monkeypatch):
+    def make(tasks, *, slots=2, queue_size=2, concurrency=1, remote=False):
+        scheduler = server(*tasks)
+        scheduler.video_ready = AsyncMock(return_value=204)
+        scheduler.upload = AsyncMock(return_value=204)
+        publish = AsyncMock()
+        incoming, extracting = asyncio.Queue(), asyncio.Queue()
+        downloaded = asyncio.Event()
+        source = tmp_path / "downloads"
+        shared = (
+            None
+            if remote
+            else SharedMaterials(tmp_path / "materials", max_waiting=20, max_age_seconds=3600)
+        )
+
+        async def download(task, progress, path):
+            path.write_bytes(b"validated mp4")
+            progress.stage = "downloading"
+            progress.received_bytes = progress.total_bytes = path.stat().st_size
+            incoming.put_nowait(task)
+            await downloaded.wait()
+            return "raw-sha256"
+
+        async def make_bundle(source, target, original_digest):
+            target.write_bytes(b"tar")
+            released = asyncio.Event()
+            extracting.put_nowait((source, released))
+            await released.wait()
+            return Bundle(target.stat().st_size, source.stem, 0)
+
+        extractor = SimpleNamespace(create=make_bundle)
+        downloader = Downloader(
+            Mock(), scheduler, Mock(), source, preextractor=extractor, materials=shared, min_free=0
+        )
+        monkeypatch.setattr(downloader, "_download", download)
+        runner = Runner(
+            scheduler,
+            {DOWNLOAD_VIDEO: downloader},
+            {DOWNLOAD_VIDEO: slots},
+            available_identities=lambda: 1,
+            publish=publish,
+            downloader=downloader,
+            settings=Settings(
+                service_token=TOKEN,
+                preextract_media=True,
+                preextract_queue_size=queue_size,
+                preextract_concurrency=concurrency,
+                deliver_concurrency=1,
+                deliver_queue_size=1,
+            ),
+        )
+        return SimpleNamespace(
+            runner=runner,
+            scheduler=scheduler,
+            downloader=downloader,
+            extractor=extractor,
+            incoming=incoming,
+            extracting=extracting,
+            downloaded=downloaded,
+            source=source,
+            shared=shared,
+            publish=publish,
+        )
+
+    return make
+
+
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="FFmpeg required"
+)
+async def test_real_ffmpeg_extracts_next_tar_while_previous_upload_is_blocked(
+    pipeline, tmp_path, monkeypatch, caplog
+):
+    tasks = [task(task_id=f"transfer-{index}") for index in range(2)]
+    p = pipeline(tasks, remote=True)
+    raw = tmp_path / "input.mp4"
+    await preextract._run(
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=128x96:r=24:d=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=700:r=16000",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        "-shortest",
+        str(raw),
+    )
+    real = preextract.Preextractor(Settings(service_token=TOKEN))
+    built = asyncio.Queue()
+    uploading, finish_upload = asyncio.Event(), asyncio.Event()
+    caplog.set_level("INFO", logger=preextract.upload_metrics.name)
+
+    async def download_video(task, progress, path):
+        shutil.copyfile(raw, path)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    async def make_bundle(source, target, digest):
+        bundle = await real.create(source, target, digest)
+        built.put_nowait((source, target))
+        return bundle
+
+    async def upload(task, path, sha256, *, timeout):
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == sha256
+        uploading.set()
+        await finish_upload.wait()
+        return 204
+
+    monkeypatch.setattr(p.downloader, "_download", download_video)
+    p.extractor.create = make_bundle
+    p.scheduler.upload.side_effect = upload
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(15):
+            await uploading.wait()
+            for _ in tasks:
+                source, target = await built.get()
+                assert not source.exists()
+                with tarfile.open(target) as bundle:
+                    assert {"manifest.json", "frames/000.jpg", "audio/000.mp3"} <= set(
+                        bundle.getnames()
+                    )
+            assert p.runner.preextract_status() == {"pending": 0, "running": 0}
+            p.scheduler.upload.assert_awaited_once()
+            assert p.runner.attempt_ids() == {entry.attempt_id for entry in tasks}
+            finish_upload.set()
+            await p.runner.shutdown(claim_loop, 5)
+    finally:
+        if not claim_loop.done():
+            await p.runner.shutdown(claim_loop, 0)
+    assert p.scheduler.upload.await_count == 2
+    assert not list(p.source.iterdir())
+    assert sum("preextract_queue_wait_ms=" in message for message in caplog.messages) == 2
+    assert sum("deliver_queue_wait_ms=" in message for message in caplog.messages) == 2
+
+
+@pytest.mark.parametrize("outcome", ["success", "exhausted", "forbidden"])
+async def test_pipeline_reuses_the_tar_for_transient_put_failures(pipeline, monkeypatch, outcome):
+    entry = task()
+    p = pipeline([entry], remote=True)
+    delays = AsyncMock()
+    monkeypatch.setattr(download.asyncio, "sleep", delays)
+    uploads = []
+
+    async def upload(task, path, sha256, *, timeout):
+        uploads.append((task.attempt_id, path, sha256, path.read_bytes()))
+        assert task.attempt_id in p.runner.attempt_ids()
+        if outcome == "forbidden":
+            return 403
+        if outcome == "exhausted" or len(uploads) < 3:
+            raise httpx.ConnectError("connection interrupted")
+        return 204
+
+    async def defer(attempt_id, *_):
+        assert attempt_id in p.runner.attempt_ids()
+        assert not list(p.source.iterdir())
+
+    p.scheduler.upload.side_effect = upload
+    p.scheduler.defer.side_effect = defer
+    p.downloaded.set()
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(4):
+            source, finish = await p.extracting.get()
+            finish.set()
+            await asyncio.gather(*p.runner.jobs())
+    finally:
+        await p.runner.shutdown(claim_loop, 0)
+    assert uploads == [(entry.attempt_id, source.with_suffix(".tar"), source.stem, b"tar")] * (
+        1 if outcome == "forbidden" else 3
+    )
+    assert delays.await_args_list == ([] if outcome == "forbidden" else [call(1), call(3)])
+    assert p.scheduler.defer.await_count == (0 if outcome == "success" else 1)
+    assert p.extracting.empty()
+    assert not list(p.source.iterdir())
+
+
+async def test_hung_material_put_attempts_retry_the_same_tar_before_deferring(
+    pipeline, monkeypatch
+):
+    entry = task()
+    p = pipeline([entry], remote=True)
+    settings = Settings(service_token=TOKEN)
+    scheduler = Scheduler(settings)
+    await scheduler._http.aclose()
+    payloads = []
+    timeout = 0.02
+    delays = AsyncMock()
+    monkeypatch.setattr(download, "MATERIAL_PUT_TIMEOUT_SECONDS", timeout)
+    monkeypatch.setattr(download.asyncio, "sleep", delays)
+
+    async def hung_put(request):
+        assert request.method == "PUT"
+        assert request.headers["X-Attempt-ID"] == entry.attempt_id
+        assert set(request.extensions["timeout"].values()) == {timeout}
+        payloads.append(request.content)
+        await asyncio.Future()
+
+    async def defer(*_):
+        assert len(payloads) == 3
+        assert not list(p.source.iterdir())
+
+    async with httpx.AsyncClient(
+        base_url=settings.scheduler_url, transport=httpx.MockTransport(hung_put)
+    ) as client:
+        scheduler._http = client
+        p.scheduler.upload.side_effect = scheduler.upload
+        p.scheduler.defer.side_effect = defer
+        p.downloaded.set()
+        claim_loop = asyncio.create_task(p.runner.run())
+        try:
+            async with asyncio.timeout(4):
+                source, finish = await p.extracting.get()
+                finish.set()
+                await asyncio.gather(*p.runner.jobs())
+        finally:
+            await p.runner.shutdown(claim_loop, 0)
+
+    assert payloads == [b"tar"] * 3
+    assert delays.await_args_list == [call(1), call(3)]
+    assert p.scheduler.upload.await_args_list == [
+        call(entry, source.with_suffix(".tar"), source.stem, timeout=timeout)
+    ] * 3
+    p.scheduler.defer.assert_awaited_once()
+
+
+async def test_pipeline_releases_extractor_under_delivery_backpressure_and_cleans_on_shutdown(
+    pipeline,
+):
+    tasks = [task(task_id=f"transfer-{index}") for index in range(6)]
+    p = pipeline(tasks, slots=10, queue_size=1, remote=True)
+    upload_started = asyncio.Event()
+    upload_cancelled = asyncio.Event()
+
+    async def upload(*_, timeout):
+        upload_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            upload_cancelled.set()
+
+    p.scheduler.upload.side_effect = upload
+    p.downloaded.set()
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(4):
+            for _ in range(3):
+                _, finish = await p.extracting.get()
+                finish.set()
+            await upload_started.wait()
+            source, _ = await p.extracting.get()
+            assert source.name == f"{tasks[3].task_id}-{tasks[3].run}-{tasks[3].attempt_id}.mp4"
+            assert list(p.source.glob("*.mp4")) == [source]
+            assert p.runner.preextract_status() == {"pending": 0, "running": 1}
+            assert p.runner._deliver_reserved == 2
+            assert p.runner._capacity()[DOWNLOAD_VIDEO] == 0
+            assert p.runner.attempt_ids() == {entry.attempt_id for entry in tasks[:4]}
+            p.scheduler.upload.assert_awaited_once()
+            await p.runner.shutdown(claim_loop, 0.01)
+    finally:
+        if not claim_loop.done():
+            await p.runner.shutdown(claim_loop, 0)
+    assert upload_cancelled.is_set()
+    p.scheduler.upload.assert_awaited_once()
+    assert not list(p.source.iterdir())
+    assert not p.runner.attempt_ids()
+
+
+@pytest.mark.parametrize(
+    ("dynamic", "enabled", "attempts", "delay"),
+    [
+        (True, True, 0, 7),
+        (True, True, 1, 19),
+        (False, True, 1, 300),
+        (True, False, 0, 60),
+        (True, True, 2, None),
+    ],
+)
+async def test_dynamic_crawl_fast_retry_preserves_avoid_and_attempt_limit(
+    monkeypatch, dynamic, enabled, attempts, delay
+):
+    monkeypatch.setenv("VC_CRAWL_DYNAMIC_RETRY_SECONDS", "[7,19]")
+    monkeypatch.setattr(runner_module.random, "uniform", lambda *_: 1)
+    entry = task(CRAWL_CREATOR, attempts=attempts)
+    scheduler = server(entry)
+    publish = AsyncMock()
+    handler = AsyncMock(
+        side_effect=Retry("browser context closed", "proxy:1", fast_dynamic_retry=dynamic)
+    )
+    runner = Runner(
+        scheduler,
+        {CRAWL_CREATOR: handler},
+        {CRAWL_CREATOR: 1},
+        available_identities=lambda: 1,
+        publish=publish,
+        settings=Settings(service_token=TOKEN, crawl_dynamic_fast_mode=enabled),
+    )
+    await runner._fill()
+    await asyncio.gather(*runner.jobs())
+    if delay is None:
+        scheduler.defer.assert_not_awaited()
+        assert publish.await_args.args[0]["conclusion"] == "failed"
+    else:
+        scheduler.defer.assert_awaited_once_with(
+            entry.attempt_id, delay, "browser context closed", True, "proxy:1"
+        )
+
+
+@pytest.mark.parametrize(("slots", "capacity", "next_claim"), [(2, 3, 2), (4, 2, 1)])
+async def test_pipeline_reserves_capacity_and_refills_while_extraction_is_busy(
+    pipeline, slots, capacity, next_claim
+):
+    tasks = [task(task_id=f"transfer-{index}") for index in range(6)]
+    p = pipeline(tasks, slots=slots, queue_size=capacity)
+    runner = p.runner
+    claim_loop = asyncio.create_task(runner.run())
+    try:
+        async with asyncio.timeout(5):
+            assert {(await p.incoming.get()).attempt_id for _ in range(2)} == {
+                entry.attempt_id for entry in tasks[:2]
+            }
+            assert runner.busy(DOWNLOAD_VIDEO) == 2
+            assert runner._capacity()[DOWNLOAD_VIDEO] == 0
+            p.downloaded.set()  # Both transfers complete in the same event loop turn.
+            first_source, first_release = await p.extracting.get()
+            assert first_source.exists()
+            count = 2 + next_claim
+            assert {(await p.incoming.get()).attempt_id for _ in range(next_claim)} == {
+                entry.attempt_id for entry in tasks[2:count]
+            }
+            assert p.scheduler.claim.await_args_list == [
+                call({DOWNLOAD_VIDEO: 2}),
+                call({DOWNLOAD_VIDEO: next_claim}),
+            ]
+            assert runner.busy(DOWNLOAD_VIDEO) == 0
+            assert runner.preextract_status() == {"pending": capacity, "running": 1}
+            assert runner._capacity()[DOWNLOAD_VIDEO] == 0
+            assert runner.attempt_ids() == {entry.attempt_id for entry in tasks[:count]}
+            assert p.extracting.empty()
+            assert p.incoming.empty()
+
+            first_release.set()
+            _, second_release = await p.extracting.get()
+            assert second_release is not first_release
+            assert await p.incoming.get() == tasks[count]
+    finally:
+        await runner.shutdown(claim_loop, 0)
+    assert list(p.source.iterdir()) == []
+
+
+async def test_pipeline_removes_progress_but_renews_original_attempt_through_ready(pipeline):
+    first, second = task(task_id="first"), task(task_id="second")
+    p = pipeline([first, second])
+    ready = asyncio.get_running_loop().create_future()
+    finish_ready = asyncio.Event()
+
+    async def video_ready(task, size, sha256):
+        assert (p.shared.root / sha256).read_bytes() == b"tar"
+        assert size == 3
+        if not ready.done():
+            ready.set_result(task.attempt_id)
+            await finish_ready.wait()
+        return 204
+
+    p.scheduler.video_ready.side_effect = video_ready
+    app = control_api(TOKEN, p.runner, Mock(), p.scheduler, p.downloader.progress)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://crawler",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with client, asyncio.timeout(5):
+            for _ in range(2):
+                await p.incoming.get()
+            progress = (await client.get("/api/download-progress")).json()
+            assert [entry["stage"] for entry in progress] == ["downloading", "downloading"]
+            assert all(entry["received_bytes"] == entry["total_bytes"] for entry in progress)
+
+            p.downloaded.set()
+            source, release = await p.extracting.get()
+            assert (await client.get("/api/download-progress")).json() == []
+            assert p.runner.busy(DOWNLOAD_VIDEO) == 0
+            assert p.runner.attempt_ids() == {first.attempt_id, second.attempt_id}
+            release.set()
+            completed_id = await ready
+            _, release = await p.extracting.get()
+            assert not source.exists()
+            ids = {first.attempt_id, second.attempt_id}
+            assert p.runner.attempt_ids() == ids
+            assert p.runner.preextract_status() == {"pending": 0, "running": 1}
+            _, first_job = p.runner._processing[completed_id]
+            finish_ready.set()
+            await first_job
+            assert p.runner.attempt_ids() == ids - {completed_id}
+            release.set()
+            await asyncio.gather(*p.runner.jobs())
+            assert p.runner.attempt_ids() == set()
+    finally:
+        await p.runner.shutdown(claim_loop, 0)
+    assert list(p.source.iterdir()) == []
+    assert p.scheduler.video_ready.await_count == 2
+
+
+@pytest.mark.parametrize("failure", ["extract", "delivery", "terminal"])
+async def test_pipeline_failure_cleans_artifacts_before_reporting(pipeline, failure):
+    claimed = task(attempts=2 if failure == "terminal" else 0)
+    p = pipeline([claimed])
+    reporting, finish_report = asyncio.Event(), asyncio.Event()
+
+    async def create(source, target, _digest):
+        target.write_bytes(b"partial tar")
+        if failure != "delivery":
+            raise RuntimeError("extraction failed")
+        return Bundle(target.stat().st_size, "tar-digest", 0)
+
+    async def report(*args):
+        if args[0] == claimed.attempt_id or args[0]["type"] == "download_failed":
+            assert list(p.source.iterdir()) == []
+            reporting.set()
+            await finish_report.wait()
+
+    p.extractor.create = create
+    p.scheduler.video_ready.return_value = 422
+    p.scheduler.defer.side_effect = report
+    p.publish.side_effect = report
+    p.downloaded.set()
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        await asyncio.wait_for(reporting.wait(), 5)
+        assert p.runner.attempt_ids() == {claimed.attempt_id}
+        assert p.runner.busy(DOWNLOAD_VIDEO) == 0
+        assert p.runner.preextract_status() == {"pending": 0, "running": 0}
+        finish_report.set()
+        await asyncio.wait_for(asyncio.gather(*p.runner.jobs()), 5)
+        assert p.runner.attempt_ids() == set()
+    finally:
+        await p.runner.shutdown(claim_loop, 0)
+    if failure == "terminal":
+        result = p.publish.await_args.args[0]
+        assert result["type"] == "download_failed"
+        assert result["attempt_id"] == claimed.attempt_id
+        assert "extraction failed" in result["reason"]
+        p.scheduler.defer.assert_not_awaited()
+    else:
+        attempt_id, _, reason, consume, _ = p.scheduler.defer.await_args.args
+        assert (attempt_id, consume) == (claimed.attempt_id, True)
+        assert ("extraction failed" if failure == "extract" else "SHA-256") in reason
+
+
+async def test_pipeline_shutdown_drains_queued_and_running_attempts(pipeline):
+    first, second, unclaimed = [task(task_id=f"task-{index}") for index in range(3)]
+    p = pipeline([first, second, unclaimed])
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(5):
+            for _ in range(2):
+                await p.incoming.get()
+            shutdown = asyncio.create_task(p.runner.shutdown(claim_loop, 4))
+            await asyncio.shield(claim_loop)
+            p.downloaded.set()
+            _, release = await p.extracting.get()
+            assert p.runner.preextract_status() == {"pending": 1, "running": 1}
+            assert p.runner.attempt_ids() == {first.attempt_id, second.attempt_id}
+            assert not shutdown.done()
+            release.set()
+            _, release = await p.extracting.get()
+            release.set()
+            await shutdown
+    finally:
+        if not claim_loop.done() or p.runner.jobs():
+            await p.runner.shutdown(claim_loop, 0)
+    p.scheduler.claim.assert_awaited_once_with({DOWNLOAD_VIDEO: 2})
+    assert {entry.args[0].attempt_id for entry in p.scheduler.video_ready.await_args_list} == {
+        first.attempt_id,
+        second.attempt_id,
+    }
+    assert p.runner.attempt_ids() == set()
+    assert p.runner.preextract_status() == {"pending": 0, "running": 0}
+    assert list(p.source.iterdir()) == []
+
+
+async def test_pipeline_shutdown_timeout_cleans_queued_files_and_kills_child(pipeline, monkeypatch):
+    p = pipeline([task(task_id="running"), task(task_id="queued")])
+    spawned = asyncio.Queue()
+    spawn = asyncio.create_subprocess_exec
+
+    async def capture_process(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        spawned.put_nowait(process)
+        return process
+
+    async def create(source, target, _digest):
+        target.write_bytes(b"partial tar")
+        await preextract._run(sys.executable, "-c", "import time; time.sleep(60)")
+
+    p.extractor.create = create
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_process)
+    p.downloaded.set()
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(5):
+            process = await spawned.get()
+            assert p.runner.preextract_status() == {"pending": 1, "running": 1}
+            [deadline] = [
+                deadline
+                for deadline in p.runner._processing_deadlines.values()
+                if deadline.when() is not None
+            ]
+            await p.runner.shutdown(claim_loop, 0.01)
+            assert deadline.when() is None  # The old timeout cannot interrupt subprocess cleanup.
+            assert process.returncode is not None
+    finally:
+        if not claim_loop.done() or p.runner.jobs():
+            await p.runner.shutdown(claim_loop, 0)
+    assert spawned.empty()
+    assert p.runner.jobs() == []
+    assert p.runner.attempt_ids() == set()
+    assert p.runner.preextract_status() == {"pending": 0, "running": 0}
+    assert list(p.source.iterdir()) == []
+    p.scheduler.video_ready.assert_not_awaited()
+
+
+@pytest.mark.parametrize("delivery", ["defer", "result"])
+async def test_pipeline_backpressure_counts_persistently_failing_reports(pipeline, delivery):
+    tasks = [
+        task(task_id=f"transfer-{index}", attempts=2 if delivery == "result" else 0)
+        for index in range(20)
+    ]
+    p = pipeline(tasks, slots=10, queue_size=2)
+    reports = asyncio.Queue()
+
+    async def extract(*args):
+        raise Retry("extraction failed")
+
+    async def defer(attempt_id, *args):
+        reports.put_nowait(attempt_id)
+        raise httpx.ConnectError("scheduler unavailable")
+
+    async def publish(event):
+        if event["type"] == "download_failed":
+            reports.put_nowait(event["attempt_id"])
+            raise RedisConnectionError("broker unavailable")
+
+    p.extractor.create = extract
+    p.scheduler.defer.side_effect = defer
+    p.publish.side_effect = publish
+    p.downloaded.set()
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(5):
+            assert {await reports.get(), await reports.get()} == {
+                entry.attempt_id for entry in tasks[:2]
+            }
+            assert p.runner.preextract_status() == {"pending": 0, "running": 0}
+            assert p.runner.attempt_ids() == {entry.attempt_id for entry in tasks[:2]}
+            for _ in range(5):
+                await p.runner._fill()
+            p.scheduler.claim.assert_awaited_once_with({DOWNLOAD_VIDEO: 2})
+
+            p.runner.revoke([tasks[0].attempt_id])
+            assert await reports.get() == tasks[2].attempt_id
+            assert p.runner.attempt_ids() == {entry.attempt_id for entry in tasks[1:3]}
+            assert p.scheduler.claim.await_args_list == [
+                call({DOWNLOAD_VIDEO: 2}),
+                call({DOWNLOAD_VIDEO: 1}),
+            ]
+    finally:
+        await p.runner.shutdown(claim_loop, 0)
+    assert p.runner.jobs() == []
+
+
+async def test_active_attempt_budget_is_shared_across_kinds_and_returns(monkeypatch):
+    monkeypatch.setattr(runner_module, "MAX_ACTIVE_ATTEMPTS", 4)
+    returned = task(task_id="returning")
+    crawls = [task(CRAWL_CREATOR, task_id=f"crawl-{index}") for index in range(4)]
+    downloads = [task(task_id=f"download-{index}") for index in range(4)]
+    scheduler = server(*crawls, *downloads)
+    hold = asyncio.Event()
+
+    async def defer(*args):
+        await hold.wait()
+
+    async def execute(*args):
+        await hold.wait()
+
+    scheduler.defer.side_effect = defer
+    runner = run_with(
+        scheduler, execute, slots={CRAWL_CREATOR: 2, DOWNLOAD_VIDEO: 10}, available=lambda: 10
+    )
+    runner._return(returned, "try later")
+    try:
+        await runner._fill()
+        await runner._fill()
+        scheduler.claim.assert_awaited_once_with({CRAWL_CREATOR: 2, DOWNLOAD_VIDEO: 1})
+        assert runner.attempt_ids() == {
+            returned.attempt_id,
+            crawls[0].attempt_id,
+            crawls[1].attempt_id,
+            downloads[0].attempt_id,
+        }
+    finally:
+        await cancel_jobs(runner)
+
+
+@pytest.mark.parametrize("http_finishes_first", [False, True])
+async def test_uvicorn_signal_starts_shutdown_during_http_drain(
+    pipeline, monkeypatch, http_finishes_first
+):
+    first, second = task(task_id="in-flight"), task(task_id="unclaimed")
+    p = pipeline([first, second], slots=1)
+    claim_loop = asyncio.create_task(p.runner.run())
+    started, http_shutdown, cleanup_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_http, http_finished, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def cleanup():
+        events.append("cleanup started")
+        cleanup_started.set()
+        await p.runner.shutdown(claim_loop, 4)
+        events.append("resources closed")
+        cleaned.set()
+
+    async def startup(server, sockets=None):
+        server.started = True
+        started.set()
+
+    async def shutdown(server, sockets=None):
+        http_shutdown.set()
+        await release_http.wait()
+        http_finished.set()
+
+    def raise_signal(sig):
+        assert sig == signal.SIGTERM
+        assert cleaned.is_set()
+        events.append("signal reraised")
+
+    monkeypatch.setattr(uvicorn.Server, "startup", startup)
+    monkeypatch.setattr(uvicorn.Server, "shutdown", shutdown)
+    monkeypatch.setattr(signal, "raise_signal", raise_signal)
+    server = CrawlerServer(uvicorn.Config(Mock(), lifespan="off"), p.runner.stop_claiming, cleanup)
+    serving = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            assert await p.incoming.get() == first
+            server.handle_exit(signal.SIGTERM, None)
+            assert not p.runner._claiming  # Synchronous with the exit request.
+            await cleanup_started.wait()
+            await http_shutdown.wait()
+            assert p.runner.attempt_ids() == {first.attempt_id}
+            assert not cleaned.is_set()
+            if http_finishes_first:
+                release_http.set()
+                await http_finished.wait()
+                assert not serving.done()
+            p.downloaded.set()
+            _, release = await p.extracting.get()
+            release.set()
+            await cleaned.wait()
+            if not http_finishes_first:
+                assert not serving.done()
+            p.scheduler.video_ready.assert_awaited_once()
+            release_http.set()
+            await asyncio.shield(serving)
+            await server.finish_cleanup()  # Same fallback called in the outer finally.
+            assert events == ["cleanup started", "resources closed", "signal reraised"]
+            p.scheduler.claim.assert_awaited_once_with({DOWNLOAD_VIDEO: 1})
+    finally:
+        release_http.set()
+        if not serving.done():
+            serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await server.finish_cleanup()
+
+
+async def test_shutdown_is_bounded_when_material_move_is_blocked(pipeline, monkeypatch, caplog):
+    p = pipeline([task()], slots=1)
+    loop = asyncio.get_running_loop()
+    move_started, move_finished = asyncio.Event(), asyncio.Event()
+    release_move = Event()
+    worker = []
+    original_place = SharedMaterials.place
+
+    def blocked_move(_source, target):
+        worker.append(current_thread())
+        target.write_bytes(b"partial tar")
+        loop.call_soon_threadsafe(move_started.set)
+        release_move.wait(5)
+        target.write_bytes(b"complete tar")
+
+    def place(*args, **kwargs):
+        try:
+            return original_place(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(move_finished.set)
+
+    monkeypatch.setattr(materials.shutil, "move", blocked_move)
+    monkeypatch.setattr(SharedMaterials, "place", place)
+    monkeypatch.setattr(download, "MATERIAL_CANCEL_SECONDS", 0.02)
+    monkeypatch.setattr(runner_module, "SHUTDOWN_CANCEL_SECONDS", 0.1)
+    p.downloaded.set()
+    claim_loop = asyncio.create_task(p.runner.run())
+    try:
+        async with asyncio.timeout(3):
+            _, release_bundle = await p.extracting.get()
+            release_bundle.set()
+            await move_started.wait()
+        async with asyncio.timeout(1):
+            await p.runner.shutdown(claim_loop, 0)
+        assert worker[0].daemon and not move_finished.is_set()
+        assert "等待素材移动停止超时" in caplog.text
+        assert p.runner.jobs() == []
+        assert list(p.source.iterdir()) == []
+        p.scheduler.video_ready.assert_not_awaited()
+
+        next_source = p.source / "next.tar"
+        next_source.write_bytes(b"tar")
+        queued_move = asyncio.create_task(p.downloader._deliver(task(), next_source, "next"))
+        try:
+            done, _ = await asyncio.wait([queued_move], timeout=0.05)
+            assert not done and len(worker) == 1
+            assert next_source.read_bytes() == b"tar"
+        finally:
+            queued_move.cancel()
+            await asyncio.gather(queued_move, return_exceptions=True)
+    finally:
+        release_move.set()
+        if worker:
+            await asyncio.wait_for(move_finished.wait(), 2)
+        if not claim_loop.done() or p.runner.jobs():
+            await p.runner.shutdown(claim_loop, 0)
+    assert list(p.shared.root.iterdir()) == []
+
+
+async def test_shutdown_cancel_wait_is_bounded_if_attempt_cleanup_stalls(monkeypatch, caplog):
+    attempt_started, release_cleanup = asyncio.Event(), asyncio.Event()
+
+    async def execute(_task):
+        attempt_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            await release_cleanup.wait()
+
+    scheduler = server(task())
+    runner = run_with(scheduler, execute)
+    monkeypatch.setattr(runner_module, "SHUTDOWN_CANCEL_SECONDS", 0.02)
+    claim_loop = asyncio.create_task(runner.run())
+    try:
+        async with asyncio.timeout(1):
+            await attempt_started.wait()
+            await runner.shutdown(claim_loop, 0)
+        assert "取消后仍有 1 个任务未完成清理" in caplog.text
+        [pending] = runner.jobs()
+        assert not pending.done()
+    finally:
+        release_cleanup.set()
+        await asyncio.gather(claim_loop, *runner.jobs(), return_exceptions=True)

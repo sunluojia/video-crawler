@@ -5,9 +5,12 @@
 """
 
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -24,17 +27,25 @@ class SharedMaterials:
         deadline = time.time() - self.max_age_seconds
         count = 0
         for path in self.root.iterdir():
-            if not path.is_file():
+            try:
+                info = path.stat()
+            except FileNotFoundError:
                 continue
-            if path.stat().st_mtime < deadline:
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if info.st_mtime < deadline:
                 path.unlink(missing_ok=True)
             elif not path.name.startswith("."):
                 count += 1
         return count
 
-    def place(self, source: Path, sha256: str) -> None:
+    def place(self, source: Path, sha256: str, *, cancelled: Event) -> None:
         """先移到同目录的临时名再改名，分析服务看到的文件一定是完整的。"""
         self.root.mkdir(parents=True, exist_ok=True)
-        moving = self.root / f".{sha256}.moving"
-        shutil.move(source, moving)
-        moving.replace(self.root / sha256)
+        moving = self.root / f".{sha256}.{uuid4().hex}.moving"
+        try:
+            shutil.move(source, moving)
+            if not cancelled.is_set():
+                moving.replace(self.root / sha256)
+        finally:
+            moving.unlink(missing_ok=True)

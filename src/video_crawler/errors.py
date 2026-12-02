@@ -35,10 +35,17 @@ class Retry(Exception):
     profile: dict | None = None
     """这次已经读到的达人资料。最后一次也没成时随失败事件回传，调度中心据此分清卡在主页还是作品列表。"""
 
-    def __init__(self, reason: str, line: str | None = None) -> None:
+    def __init__(
+        self, reason: str, line: str | None = None, *, fast_dynamic_retry: bool = False
+    ) -> None:
         super().__init__(reason)
         self.reason, self.line = reason, line
+        self.fast_dynamic_retry = fast_dynamic_retry
 
 
 class Gone(Exception):
     """内容本身的结论，例如视频已删除或设为私密：再试也没用，直接结束。"""
+
+    def __init__(self, reason: str, *, code: str | None = None) -> None:
+        super().__init__(reason)
+        self.code = code

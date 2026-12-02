@@ -6,14 +6,17 @@ from contextlib import asynccontextmanager
 from errno import ENOSPC
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlsplit
 
 import pytest
+from curl_cffi import AsyncSession
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
 from httpx import RemoteProtocolError
 
-from video_crawler import download, tiktok
+from video_crawler import download, materials, tiktok
 from video_crawler.browser import Session
 from video_crawler.errors import Gone, Retry, Wait
 from video_crawler.identities import Identity, IdentityPool
@@ -26,8 +29,14 @@ from video_crawler.settings import Settings
 WORK = "https://www.tiktok.com/@example/video/7"
 CACHED = "https://v16.tiktokcdn.com/cached"
 FRESH = "https://v16.tiktokcdn.com/fresh"
-RESIDENTIAL = {"kind": "proxy", "protocol": "http", "host": "192.0.2.1", "port": 25300}
-DIRECT = {"kind": "direct"}
+RESIDENTIAL = {
+    "kind": "proxy",
+    "dynamic": False,
+    "protocol": "http",
+    "host": "192.0.2.1",
+    "port": 25300,
+}
+DIRECT = {"kind": "direct", "dynamic": False}
 
 
 def page_data(video: dict) -> dict:
@@ -66,20 +75,23 @@ def attempt(tmp_path, monkeypatch):
         refreshed=Mock(),
     )
     trace, leases, outcomes = [], [], {}
+    routes = {CRAWL: RESIDENTIAL, DOWNLOAD: DIRECT}
 
-    async def grant(use, task_id, avoid, *, attempt_id):
+    async def grant(use, task_id, avoid, *, attempt_id, purpose):
         assert use in {CRAWL, DOWNLOAD}
+        assert purpose == DOWNLOAD_VIDEO
         assert (task_id, attempt_id, avoid) == (task.task_id, task.attempt_id, task.avoid)
-        name, route = ("US", RESIDENTIAL) if use == CRAWL else ("HK", DIRECT)
+        name = "US" if use == CRAWL else "HK"
         trace.append(("lease", name))
-        lease = Lease(f"lease-{len(leases)}", name, route)
+        lease = Lease(f"lease-{len(leases)}", name, routes[use])
         leases.append(lease)
         return lease
 
-    async def release(lease, outcome, detail, retry_after):
+    async def release(lease, outcome, _detail, _retry_after):
         trace.append(("release", lease.line, outcome))
 
-    async def upload(task, path, sha256):
+    async def upload(claimed, path, sha256):
+        assert claimed == task
         assert path.name == "task-1-attempt.mp4" and sha256 == "digest"
         trace.append(("upload",))
         return 204
@@ -96,7 +108,8 @@ def attempt(tmp_path, monkeypatch):
         status_code=200, text=html(page_data({"playAddr": FRESH})), headers={}
     )
 
-    async def get_page(url, *, headers, cookies):
+    async def get_page(url, *, headers, cookies, allow_redirects):
+        assert allow_redirects is (not routes[CRAWL]["dynamic"])
         assert (url, headers, cookies) == (WORK, {"User-Agent": "UA"}, identity.session.cookies)
         trace.append(("page", "curl"))
         return curl_response
@@ -104,8 +117,9 @@ def attempt(tmp_path, monkeypatch):
     curl_get = AsyncMock(side_effect=get_page)
 
     class CurlSession:
-        def __init__(self, *, proxy, trust_env, **kwargs):
+        def __init__(self, *, proxy, trust_env, impersonate, timeout):
             assert proxy == "http://192.0.2.1:25300" and trust_env is False
+            assert impersonate == "chrome" and timeout == 30
 
         async def __aenter__(self):
             return SimpleNamespace(get=curl_get)
@@ -117,14 +131,14 @@ def attempt(tmp_path, monkeypatch):
 
     @asynccontextmanager
     async def open_browser(profile, route):
-        assert profile == tmp_path / identity.id and route == RESIDENTIAL
+        assert profile == tmp_path / identity.id and route == routes[CRAWL]
         trace.append(("page", "chrome"))
         yield page
 
     browser_data = AsyncMock(return_value=page_data({"playAddr": FRESH}))
 
-    async def transfer(client, url, path, progress, **options):
-        assert client.headers["Referer"] == WORK
+    async def transfer(client, url, _path, _progress, **options):
+        assert client.headers["Referer"] == task.body["work"]["url"]
         assert client.headers["User-Agent"] == "UA"
         assert client.headers["Cookie"] == "tt_chain_token=test"
         assert client.timeout.read == options["slow_window"] == 45
@@ -152,7 +166,9 @@ def attempt(tmp_path, monkeypatch):
         trace=trace,
         outcomes=outcomes,
         cache=cache,
+        browsers=browsers,
         leases=leases,
+        routes=routes,
         curl_response=curl_response,
         curl_get=curl_get,
         browser_data=browser_data,
@@ -176,6 +192,93 @@ def run_attempt(attempt):
         return [call.args[0] for call in publish.await_args_list]
 
     return run
+
+
+@pytest.mark.parametrize(
+    ("content_type", "redirect", "error"),
+    [
+        ("video/mp4", None, "动态代理不读取媒体响应"),
+        ("Audio/MPEG; charset=binary", None, "动态代理不读取媒体响应"),
+        ("application/octet-stream", None, "动态代理不读取媒体响应"),
+        (None, "/@canonical/video/7", None),
+        (None, "/video.mp4", "动态代理不读取媒体地址"),
+        (None, "?redirect-loop", "动态代理上的作品页返回重定向"),
+    ],
+    ids=["video", "audio", "octet-stream", "canonical-page", "media-target", "redirect-limit"],
+)
+def test_dynamic_work_page_checks_proxy_headers_before_reading(
+    attempt, monkeypatch, content_type, redirect, error
+):
+    seen = []
+    work_url = WORK.replace("https://", "http://")
+    canonical_path = "/@canonical/video/7"
+    closed_before_body = asyncio.Event()
+
+    async def serve(reader, writer):
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            url = request.split(b" ", 2)[1].decode()
+            seen.append(url)
+            if content_type:
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
+                    "Content-Length: 1000000\r\nConnection: close\r\n\r\n".encode()
+                )
+                await writer.drain()
+                # Leave the body unsent until the client disconnects.
+                assert await reader.read() == b""
+                closed_before_body.set()
+                return
+            if urlsplit(url).path == canonical_path:
+                body = html(page_data({"playAddr": FRESH})).encode()
+                response = (
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                    f"Content-Length: {len(body)}\r\n".encode()
+                )
+            else:
+                body = b""
+                response = (
+                    f"HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\n".encode()
+                )
+            writer.write(response + b"Connection: close\r\n\r\n" + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    monkeypatch.setattr(download, "AsyncSession", AsyncSession)
+    attempt.task.body["work"]["url"] = work_url
+
+    async def fetch_through_proxy():
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as proxy:
+            port = proxy.sockets[0].getsockname()[1]
+            attempt.routes[CRAWL] = RESIDENTIAL | {
+                "host": "127.0.0.1", "port": port, "dynamic": True
+            }
+            async with asyncio.timeout(5):
+                if error:
+                    with pytest.raises(Retry, match=error):
+                        await attempt.run(attempt.task)
+                else:
+                    await attempt.run(attempt.task)
+                if content_type:
+                    await closed_before_body.wait()
+
+    # curl_cffi needs an event loop with socket readiness callbacks on Windows.
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(fetch_through_proxy())
+
+    assert seen[0] == work_url
+    if error is None:
+        assert [urlsplit(url).path for url in seen[1:]] == [canonical_path]
+        attempt.scheduler.upload.assert_awaited_once()
+    elif redirect == "?redirect-loop":
+        assert seen[1:] == [work_url + redirect] * 3
+        attempt.scheduler.upload.assert_not_awaited()
+    else:
+        assert seen == [work_url]
+        attempt.scheduler.upload.assert_not_awaited()
+    attempt.page.goto.assert_not_awaited()
 
 
 async def test_download_does_not_request_a_line_without_an_identity(attempt):
@@ -318,10 +421,25 @@ async def test_curl_content_failure_is_terminal_without_chrome(
 
     assert [event["type"] for event in events] == ["accepted", "download_failed"]
     assert events[-1]["reason"] == reason
+    expected_code = "restricted_no_play_url" if "服务端未返回播放地址" in reason else None
+    assert events[-1]["error_code"] == expected_code
     assert attempt.trace == [("lease", "US"), ("page", "curl"), ("release", "US", "normal")]
     attempt.scheduler.defer.assert_not_awaited()
     attempt.scheduler.upload.assert_not_awaited()
     attempt.page.goto.assert_not_awaited()
+
+
+async def test_chrome_restricted_video_reports_code_even_with_a_visible_gate(attempt, run_attempt):
+    attempt.curl_response.text = ""
+    attempt.browser_data.return_value = page_data(
+        {"playAddr": "", "downloadAddr": "", "bitrateInfo": []}
+    )
+    attempt.page.evaluate.return_value = "Log in to watch this video"
+    events = await run_attempt()
+    assert events[-1]["type"] == "download_failed"
+    assert events[-1]["error_code"] == "restricted_no_play_url"
+    assert events[-1]["reason"] == "视频需登录查看"
+    attempt.scheduler.defer.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -639,9 +757,10 @@ async def test_preextract_upload_and_cancellation_clean_up(attempt, monkeypatch,
                 raise RuntimeError("FFmpeg failed")
         return Bundle(3, "tar-hash", 0.05)
 
-    async def upload(task, path, sha256):
+    async def upload(task, path, sha256, *, timeout):
         assert task == attempt.task
         assert path.name == "task-1-attempt.tar" and sha256 == "tar-hash"
+        assert timeout == 120
         assert list(raw_dir.iterdir()) == [path]
         assert path.read_bytes() == b"tar"
         upload_started.set()
@@ -721,3 +840,19 @@ def test_videos_nobody_took_in_time_are_removed(tmp_path):
 
     assert shared.waiting() == 1
     assert sorted(path.name for path in tmp_path.iterdir()) == [".x.moving", "fresh"]
+
+
+def test_material_placement_cleans_interrupted_copy(tmp_path, monkeypatch):
+    source = tmp_path / "video.tar"
+    source.write_bytes(b"tar")
+    shared = SharedMaterials(tmp_path / "shared", max_waiting=10, max_age_seconds=3600)
+
+    def failed_move(_source, target):
+        target.write_bytes(b"partial")
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(materials.shutil, "move", failed_move)
+    with pytest.raises(OSError, match="copy interrupted"):
+        shared.place(source, "digest", cancelled=Event())
+    assert list(shared.root.iterdir()) == []
+    assert source.read_bytes() == b"tar"

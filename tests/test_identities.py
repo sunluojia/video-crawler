@@ -1,6 +1,7 @@
 """身份池的快照和账号池页面的操作，见爬取方案第 6.3 节。"""
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -380,7 +381,9 @@ async def test_warming_can_resize_and_reserves_each_profile_and_target_slot(
 async def test_stopping_parallel_warmers_returns_leases_and_removes_unfinished_profiles(
     pool: IdentityPool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    leases = [Lease(f"lease-{i}", "203.0.113.1", {"kind": "direct"}) for i in range(2)]
+    leases = [
+        Lease(f"lease-{i}", "203.0.113.1", {"kind": "direct", "dynamic": False}) for i in range(2)
+    ]
     monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(side_effect=leases))
     release = AsyncMock()
     monkeypatch.setattr(pool._scheduler, "release", release)
@@ -455,7 +458,7 @@ def pressure_pool(
 @pytest.fixture
 def warm_session(pressure_pool: PressurePool, monkeypatch: pytest.MonkeyPatch) -> Session:
     pool, _ = pressure_pool
-    lease = Lease("warm", "203.0.113.1", {"kind": "direct"})
+    lease = Lease("warm", "203.0.113.1", {"kind": "direct", "dynamic": False})
     monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(return_value=lease))
     monkeypatch.setattr(pool._scheduler, "release", AsyncMock())
 
@@ -469,6 +472,32 @@ def warm_session(pressure_pool: PressurePool, monkeypatch: pytest.MonkeyPatch) -
     session = Session({"tt_chain_token": "renewed"}, "ua", "146")
     monkeypatch.setattr(identities, "session_of", AsyncMock(return_value=session))
     return session
+
+
+async def test_warm_logs_lease_and_previous_retries_without_session_data(
+    pressure_pool, warm_session, monkeypatch, caplog
+):
+    pool, now = pressure_pool
+    identity = add(pool, "retry", warmed=False)
+    monkeypatch.setattr(identities, "session_of", AsyncMock(side_effect=[None, warm_session]))
+    caplog.set_level("INFO", logger=identities.__name__)
+
+    assert not await pool._warm(identity)
+    now[0] += 90
+    assert await pool._warm(identity)
+
+    failed, recovered = [
+        json.loads(message.removeprefix("identity_warm "))
+        for message in caplog.messages
+        if message.startswith("identity_warm ")
+    ]
+    assert [failed["outcome"], recovered["outcome"]] == ["failed", "ok"]
+    assert [failed["retry_count"], recovered["retry_count"]] == [0, 1]
+    assert recovered["task_id"] is None
+    assert recovered["lease_id"] == "warm"
+    assert recovered["proxy_line"] == "203.0.113.1"
+    assert recovered["warm_elapsed_ms"] >= 0
+    assert "renewed" not in caplog.text
 
 
 async def test_four_healthy_profiles_warm_before_a_new_identity_and_five_probes(
@@ -696,7 +725,9 @@ async def test_pressure_warm_starts_remain_ninety_seconds_apart_despite_wakes(
     for identity in stale:
         identity.listing_fails = identities.COUNTED_FAILS
         identity.listing_refresh_at = now[0]
-    grants = AsyncMock(return_value=Lease("warm-lease", "203.0.113.1", {"kind": "direct"}))
+    grants = AsyncMock(
+        return_value=Lease("warm-lease", "203.0.113.1", {"kind": "direct", "dynamic": False})
+    )
     release = AsyncMock()
     monkeypatch.setattr(pool._scheduler, "lease", grants)
     monkeypatch.setattr(pool._scheduler, "release", release)

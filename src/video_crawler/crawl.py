@@ -10,7 +10,7 @@ from typing import Literal
 from patchright.async_api import Error as BrowserError
 
 from video_crawler import tiktok, tiktok_client
-from video_crawler.browser import Browsers, Session
+from video_crawler.browser import BrowserLaunchError, Browsers, Session
 from video_crawler.errors import Retry, Wait
 from video_crawler.identities import IdentityPool
 from video_crawler.routes import proxy_reachable, proxy_url
@@ -18,6 +18,7 @@ from video_crawler.scheduler import CRAWL, ClaimedTask, ListingResult, Scheduler
 from video_crawler.settings import MAX_VIDEO_HEIGHT
 from video_crawler.tiktok_client.creator_listing import CREATOR_BATCH_LIMIT
 from video_crawler.tiktok_client.transport import (
+    CrawlWait,
     ListingFailure,
     proxy_connection_error,
     retry_after_seconds,
@@ -85,7 +86,11 @@ class Crawler:
         identity = self._pool.take(for_listing=True)
         try:
             lease = await self._scheduler.lease(
-                CRAWL, task.task_id, task.avoid, attempt_id=task.attempt_id
+                CRAWL,
+                task.task_id,
+                task.avoid,
+                attempt_id=task.attempt_id,
+                purpose="crawl_creator",
             )
         except BaseException:
             self._pool.give_back(identity)
@@ -97,6 +102,9 @@ class Crawler:
         refreshed_session: Session | None = None
         captured_media: list[tuple[str, list[str]]] = []
         handle, limit, line = progress.handle, progress.max_works, lease.line
+        proxy: str | None = None
+        page_acquired = False
+        network_used = False
 
         def remember_media(work_id: str, urls: list[str]) -> None:
             captured_media.append((work_id, urls))
@@ -106,7 +114,9 @@ class Crawler:
                 self._pool.note("list", content_bytes > 0)
             response = {
                 "identity_id": identity.id,
+                "task_id": progress.task_id,
                 "line": line,
+                "proxy_line": line,
                 "status": status,
                 "content_bytes": content_bytes,
             }
@@ -115,16 +125,15 @@ class Crawler:
         def update_progress(pages: int, works: int) -> None:
             progress.pages_read, progress.works_found = pages, works
 
-        proxy: str | None = None
-
         async def read_crawl() -> dict:
-            nonlocal crawled_profile, refreshed_session, proxy
+            nonlocal crawled_profile, refreshed_session, proxy, page_acquired, network_used
             proxy = await proxy_url(lease.route)
             http_session = await self._http.get(proxy)
             session = identity.session
             user_agent = session.user_agent if session else DEFAULT_USER_AGENT
             cookies = session.cookies if session else {}
             progress.stage = "profile"
+            network_used = True
             profile = tiktok_client.ProfileClient(
                 user_agent, cookies=cookies, proxy=proxy, session=http_session
             )
@@ -179,6 +188,7 @@ class Crawler:
                 # Without a secUid to substitute, capture the current creator's template.
                 if template is None or cached_token != token or creator.sec_uid is None:
                     async with self._browsers.open_crawl(path, lease.route, line=line) as page:
+                        page_acquired = True
                         template, refreshed_session = await tiktok_client.capture_listing_template(
                             page, handle, line=line
                         )
@@ -201,6 +211,7 @@ class Crawler:
                 self._templates.pop(identity.id, None)
                 listing = start_listing()
                 async with self._browsers.open_crawl(path, lease.route, line=line) as page:
+                    page_acquired = True
                     fallback = await tiktok_client.read_listing_via_browser(
                         page,
                         handle,
@@ -233,23 +244,49 @@ class Crawler:
         except asyncio.CancelledError:
             outcome = "normal"
             raise
-        except tiktok_client.CrawlWait as wait:
+        except CrawlWait as wait:
             outcome, detail = wait.outcome, wait.reason
             if outcome == "throttled":
                 retry_after = int(wait.seconds)
             raise
         except (Retry, BrowserError) as error:
-            failure = error if isinstance(error, Retry) else Retry(f"浏览器出错：{error}", line)
+            if getattr(lease, "auth_failed", False):
+                outcome, detail = "auth_failed", "代理认证失败（407）"
+                raise CrawlWait(60, detail, "auth_failed") from error
+            dynamic = bool(lease.route.get("dynamic"))
+            failure = (
+                error
+                if isinstance(error, Retry)
+                else Retry(f"浏览器出错：{error}", line, fast_dynamic_retry=dynamic)
+            )
             if progress.stage == "listing":
                 failure.profile = crawled_profile
             detail = failure.reason
             if proxy_connection_error(detail) or isinstance(error.__cause__, OSError):
                 await self._http.discard(proxy)
-            if proxy_connection_error(detail) and not await proxy_reachable(lease.route):
-                outcome, detail = "proxy_down", "连接代理失败，复查代理端口无响应"
-                raise Wait(60, detail, CRAWL) from error
+            traffic = lease.route.get("_traffic")
+            if proxy_connection_error(detail):
+                try:
+                    reachable = await proxy_reachable(lease.route)
+                except asyncio.CancelledError:
+                    if traffic is not None and (traffic.tx_bytes or traffic.rx_bytes):
+                        outcome = "normal"
+                    raise
+                if not reachable:
+                    outcome, detail = "proxy_down", "连接代理失败，复查代理端口无响应"
+                    raise Wait(60, detail, CRAWL) from error
+            elif (
+                not page_acquired
+                and not network_used
+                and isinstance(error, BrowserLaunchError)
+                and not error.proxy_probed
+                and (traffic is None or not (traffic.tx_bytes or traffic.rx_bytes))
+            ):
+                outcome = "unused"
+                raise Retry(detail) from error
             if isinstance(error, ListingFailure):
                 listing_result = error.result
+                error.fast_dynamic_retry = dynamic and error.fast_retry
             if failure is error:
                 raise
             raise failure from error

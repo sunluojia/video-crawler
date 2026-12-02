@@ -1,9 +1,15 @@
 import asyncio
+import json
+import os
+import socket
 import time
 from contextlib import asynccontextmanager, nullcontext
+from inspect import isawaitable
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from patchright._impl._errors import TargetClosedError
 from patchright.async_api import Error as BrowserError
@@ -13,12 +19,13 @@ from video_crawler import browser, crawl, identities, tiktok, tiktok_client
 from video_crawler.browser import Browsers, Session
 from video_crawler.errors import Wait
 from video_crawler.identities import Identity, IdentityPool
-from video_crawler.scheduler import ClaimedTask, Lease
+from video_crawler.scheduler import CRAWL, ClaimedTask, Lease, Scheduler
 from video_crawler.settings import Settings
 
-DIRECT = {"kind": "direct"}
+DIRECT = {"kind": "direct", "dynamic": False}
 PROXY = {
     "kind": "proxy",
+    "dynamic": False,
     "host": "private-proxy.test",
     "port": 12345,
     "protocol": "http",
@@ -34,14 +41,24 @@ class Events:
     def on(self, event, callback):
         self.listeners.setdefault(event, []).append(callback)
 
+    def once(self, event, callback):
+        def listener(emitter):
+            self.remove_listener(event, listener)
+            return callback(emitter)
+
+        self.on(event, listener)
+
     def remove_listener(self, event, callback):
         self.listeners[event].remove(callback)
         if not self.listeners[event]:
             del self.listeners[event]
 
     def emit(self, event):
-        for callback in self.listeners.get(event, ()):
-            callback(self)
+        tasks = []
+        for callback in tuple(self.listeners.get(event, ())):
+            if isawaitable(result := callback(self)):
+                tasks.append(asyncio.create_task(result))
+        return tasks
 
 
 class Tab(Events):
@@ -67,17 +84,34 @@ class Tab(Events):
     async def close(self):
         self.closed = True
         self.context.pages.remove(self)
+        await asyncio.gather(*self.emit("close"))
 
 
 class Context(Events):
     def __init__(self):
         super().__init__()
         self.pages = [Tab(self)]
+        self.routes = {}
+        self.cdp = None
+        self.new_cdp_session = AsyncMock(side_effect=self._new_cdp_session)
         self.close_calls = 0
         self.closing = asyncio.Event()
         self.closed = asyncio.Event()
         self.may_close = asyncio.Event()
         self.may_close.set()
+
+    def _new_cdp_session(self, _page):
+        self.cdp = SimpleNamespace(
+            on=Mock(), remove_listener=Mock(), send=AsyncMock(), detach=AsyncMock()
+        )
+        return self.cdp
+
+    async def route(self, glob, callback):
+        self.routes[glob] = callback
+
+    async def unroute_all(self, *, behavior):
+        assert behavior == "ignoreErrors"
+        self.routes.clear()
 
     async def new_page(self):
         page = Tab(self)
@@ -113,7 +147,7 @@ async def make_browser(monkeypatch):
             finally:
                 closed.set()
 
-        async def launch(*args, **kwargs):
+        async def launch(*_args, **_kwargs):
             context = Context()
             contexts.append(context)
             return context
@@ -150,22 +184,29 @@ def existing_profile(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("options", "blocked"),
+    ("options", "blocked", "dynamic"),
     [
-        ({}, {"image", "media", "font"}),
-        ({"block_nonessential_resources": False}, set()),
-        ({"blocked_resource_types": ("media",)}, {"media"}),
+        ({}, {"image", "media", "font"}, False),
+        ({"block_nonessential_resources": False}, set(), False),
+        ({"blocked_resource_types": ("font",)}, {"font"}, False),
+        ({"blocked_resource_types": ("font",)}, {"font"}, True),
     ],
-    ids=["default", "off", "custom"],
+    ids=["default", "off", "custom", "rola-media-required"],
 )
 async def test_crawl_intercepts_only_the_configured_nonessential_resources(
-    make_browser, existing_profile, caplog, options, blocked
+    make_browser, existing_profile, caplog, options, blocked, dynamic
 ):
-    manager, _ = await make_browser(**options)
+    manager, runtime = await make_browser(**options)
     caplog.set_level("INFO", logger=browser.__name__)
-    async with manager.open_crawl(existing_profile, PROXY, line="private-line") as page:
-        if blocked:
-            handler = page.routes["**/*"]
+    proxy = PROXY | {"dynamic": dynamic}
+    async with manager.open_crawl(existing_profile, proxy, line="private-line") as page:
+        launch_options = runtime.chromium.launch_persistent_context.await_args.kwargs
+        assert launch_options.get("service_workers") == ("block" if dynamic else None)
+        assert bool(page.context.routes) is dynamic
+        assert page.context.new_cdp_session.await_count == dynamic
+        if dynamic or blocked:
+            assert bool(page.routes) is (bool(blocked) and not dynamic)
+            handler = (page.context.routes if dynamic else page.routes)["**/*"]
             for resource_type in (
                 "image",
                 "media",
@@ -182,41 +223,101 @@ async def test_crawl_intercepts_only_the_configured_nonessential_resources(
                 "eventsource",
             ):
                 request = SimpleNamespace(
-                    resource_type=resource_type, url="https://example.test/?secret=tracking-value"
+                    resource_type=resource_type,
+                    url="https://example.test/?secret=tracking-value",
+                    frame=SimpleNamespace(page=page),
                 )
                 route = SimpleNamespace(request=request, abort=AsyncMock(), continue_=AsyncMock())
                 await handler(route)
-                if resource_type in blocked:
+                if resource_type in blocked or (dynamic and resource_type == "media"):
                     route.abort.assert_awaited_once_with()
                     route.continue_.assert_not_awaited()
                 else:
                     route.continue_.assert_awaited_once_with()
                     route.abort.assert_not_awaited()
+            if dynamic:
+                route.request.resource_type = "fetch"
+                route.request.url = "https://x.test/v.mp4"
+                await handler(route)
+                route.abort.assert_awaited_once_with()
         else:
             assert not page.routes
     assert not page.routes
     assert caplog.messages == [f"crawl_resources enabled={bool(blocked)} blocked={len(blocked)}"]
 
 
+@pytest.mark.parametrize(
+    "route_error",
+    [BrowserError("Route.continue_: Route is already handled!"), TargetClosedError()],
+    ids=["already-handled", "target-closed"],
+)
+async def test_unrouting_an_in_flight_request_does_not_break_context_close(
+    make_browser, existing_profile, route_error
+):
+    manager, runtime = await make_browser()
+    ready, unrouted = asyncio.Event(), asyncio.Event()
+
+    async def continue_request():
+        ready.set()
+        await unrouted.wait()
+        raise route_error
+
+    async with asyncio.timeout(1):
+        async with manager.open(existing_profile, PROXY | {"dynamic": True}) as page:
+            context = page.context
+            clear = context.unroute_all
+            route = SimpleNamespace(
+                request=SimpleNamespace(resource_type="document", url="https://example.test/"),
+                continue_=continue_request,
+                fallback=AsyncMock(),
+            )
+            pending = asyncio.create_task(context.routes["**/*"](route))
+            await ready.wait()
+
+            async def unroute(*, behavior):
+                assert not context.closing.is_set()
+                await clear(behavior=behavior)
+                unrouted.set()
+                await pending
+
+            context.unroute_all = unroute
+    route.fallback.assert_awaited_once_with()
+    assert context.closed.is_set() and not context.routes and runtime.forwarders[0].is_set()
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
 async def test_same_profile_and_line_reuse_chrome_but_close_each_creator_tab(
-    make_browser, existing_profile
+    make_browser, existing_profile, dynamic
 ):
     manager, runtime = await make_browser(limit=1)
-    async with manager.open_crawl(existing_profile, PROXY, line="line") as first:
+    proxy = PROXY | {"dynamic": dynamic}
+    async with manager.open_crawl(existing_profile, proxy, line="line") as first:
         context = first.context
+        first_cdp = context.cdp
         popup = await context.new_page()
         first.url = "https://example.test/first"
         popup.url = "https://example.test/popup"
-        assert "crash" in first.listeners and first.routes
+        assert "crash" in first.listeners
+        assert bool(first.routes) is not dynamic and bool(context.routes) is dynamic
     assert first.closed and popup.closed and not first.listeners and not first.routes
     assert [page.url for page in context.pages] == ["about:blank"]
     assert not runtime.forwarders[0].is_set()
 
-    reordered = dict(reversed(list(PROXY.items())))
+    if dynamic:
+        first_cdp.detach.assert_awaited_once()
+        first_cdp.remove_listener.assert_called_once_with(*first_cdp.on.call_args.args)
+
+    reordered = dict(reversed(list(proxy.items())))
     async with manager.open_crawl(existing_profile, reordered, line="line") as second:
         assert second is not first and second.context is context
         assert second.url == "about:blank"
+        if dynamic:
+            assert context.cdp is not first_cdp
+            context.cdp.detach.assert_not_awaited()
     assert second.closed and not second.listeners and not second.routes
+    if dynamic:
+        context.cdp.detach.assert_awaited_once()
+        context.cdp.remove_listener.assert_called_once_with(*context.cdp.on.call_args.args)
     runtime.chromium.launch_persistent_context.assert_awaited_once()
     assert context.close_calls == 0
     assert len(runtime.forwarders) == 1
@@ -264,20 +365,86 @@ async def test_same_identity_has_only_one_borrower_even_with_different_proxies(
 
 
 @pytest.mark.parametrize("warming", [False, True], ids=["download-address", "warm"])
-async def test_cold_navigation_waits_for_the_same_profile_and_never_filters_resources(
+async def test_cold_navigation_waits_for_the_same_profile_and_blocks_media(
     make_browser, existing_profile, monkeypatch, warming
 ):
-    manager, runtime = await make_browser(warm_headless=True)
+    manager, runtime = await make_browser(warm_headless=True, block_nonessential_resources=False)
     monkeypatch.setattr(manager, "_headless_agent", AsyncMock(return_value="Chrome/146"))
     requested = asyncio.Event()
 
     async def open_cold():
         requested.set()
-        async with manager.open(existing_profile, PROXY, warming=warming) as page:
+        proxy = PROXY | {"dynamic": True}
+        async with manager.open(existing_profile, proxy, warming=warming) as page:
             assert creator.context.closed.is_set() and runtime.forwarders[0].is_set()
-            assert not page.routes and not page.listeners
+            assert not page.routes
             assert page.context.pages == [page]
-            return page.context
+            handler = page.context.routes["**/*"]
+            for resource_type, url, blocked in (
+                ("media", "https://example.test/opaque", True),
+                ("document", "https://www.tiktok.com/@example/video/7", False),
+                ("document", "https://example.test/clip.mp4", True),
+                ("xhr", "https://v16.tiktokcdn.com/opaque", True),
+                ("xhr", "https://www.tiktok.com/api/post/item_list/", False),
+                ("fetch", "https://example.test/clip%2EMP4?token=1", True),
+                ("fetch", "https://www.tiktok.com/video/tos/id/", True),
+                ("fetch", "https://tiktokcdn.com.example.test/api", False),
+            ):
+                request = SimpleNamespace(resource_type=resource_type, url=url)
+                route = SimpleNamespace(request=request, abort=AsyncMock(), continue_=AsyncMock())
+                await handler(route)
+                assert route.abort.await_count == blocked
+                assert route.continue_.await_count == (not blocked)
+            cdp = page.context.cdp
+            page.context.new_cdp_session.assert_awaited_once_with(page)
+            [event_name, on_response] = cdp.on.call_args.args
+            assert event_name == "Fetch.requestPaused"
+            command, options = cdp.send.await_args.args
+            assert command == "Fetch.enable"
+            assert {rule["resourceType"] for rule in options["patterns"]} == {
+                "Document",
+                "Fetch",
+                "XHR",
+                "Media",
+                "Other",
+            }
+            assert all(rule["requestStage"] == "Response" for rule in options["patterns"])
+            root = "https://www.tiktok.com/"
+            cdn = "https://v16.tiktokcdn.com/opaque"
+            for resource, url, status, name, value, blocked in (
+                ("Document", root, 302, "Location", "/redirected.mp4", True),
+                ("Other", root, 302, "LOCATION", cdn, True),
+                ("Document", root, 302, "Location", "/@example/video/7", False),
+                ("Media", root, 200, "Content-Type", "video/mp4; charset=binary", True),
+                ("Media", root, 200, "Content-Type", "audio/mpeg", True),
+                ("Other", cdn, 200, "Content-Type", "application/octet-stream", True),
+                ("Other", root, 200, "Content-Type", "application/octet-stream", False),
+                ("Fetch", root, 200, "Content-Type", "application/json", False),
+            ):
+                cdp.send.reset_mock()
+                await on_response(
+                    {
+                        "requestId": "request",
+                        "request": {"url": url},
+                        "resourceType": resource,
+                        "responseStatusCode": status,
+                        "responseHeaders": [{"name": name, "value": value}],
+                    }
+                )
+                if blocked:
+                    cdp.send.assert_awaited_once_with(
+                        "Fetch.failRequest",
+                        {"requestId": "request", "errorReason": "BlockedByClient"},
+                    )
+                else:
+                    cdp.send.assert_awaited_once_with(
+                        "Fetch.continueResponse", {"requestId": "request"}
+                    )
+            context = page.context
+        cdp.remove_listener.assert_called_once_with("Fetch.requestPaused", on_response)
+        cdp.detach.assert_awaited_once()
+        assert not page.listeners
+        return context
 
     async with manager.open_crawl(existing_profile, DIRECT, line="direct") as creator:
         waiting = asyncio.create_task(open_cold())
@@ -287,8 +454,20 @@ async def test_cold_navigation_waits_for_the_same_profile_and_never_filters_reso
     context = await asyncio.wait_for(waiting, 1)
     assert context.closed.is_set() and runtime.forwarders[1].is_set()
     launch_options = runtime.chromium.launch_persistent_context.await_args.kwargs
+    assert launch_options["service_workers"] == "block"
     assert launch_options["headless"] is warming
     assert launch_options.get("user_agent") == ("Chrome/146" if warming else None)
+
+
+async def test_user_agent_probe_keeps_default_service_worker_behavior(make_browser):
+    manager, runtime = await make_browser()
+    page = SimpleNamespace(evaluate=AsyncMock(return_value="HeadlessChrome/146"))
+    probe = SimpleNamespace(new_page=AsyncMock(return_value=page), close=AsyncMock())
+    runtime.chromium.launch = AsyncMock(return_value=probe)
+
+    assert await manager._headless_agent() == "Chrome/146"
+    probe.new_page.assert_awaited_once_with()
+    probe.close.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize("failure", ["crash-event", "tab-closed", "target-closed"])
@@ -455,6 +634,203 @@ async def test_cancelled_launch_closes_chrome_before_the_profile_can_be_borrowed
     await asyncio.wait_for(second, 1)
 
 
+@pytest.fixture
+def chrome_processes(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    loop_thread = get_ident()
+    live, watched = set(), set()
+    ignore_term, ignore_kill = set(), set()
+    sent = []
+
+    def add(pid, profile, *, parent=1):
+        process = proc / str(pid)
+        process.mkdir(parents=True)
+        (process / "stat").write_text(f"{pid} (chrome) S {parent} " + "0 " * 17 + str(pid))
+        args = b"chrome\0--user-data-dir=" + os.fsencode(profile) + b"\0"
+        (process / "cmdline").write_bytes(args)
+        live.add(pid)
+
+    def exit_process(pid):
+        live.remove(pid)
+        (proc / str(pid) / "cmdline").unlink()
+        (proc / str(pid) / "stat").unlink()
+
+    def readlink(path):
+        assert get_ident() != loop_thread
+        return path.read_text() if path.name == "SingletonLock" else "/opt/chrome/chrome"
+
+    def kill(pid, signum):
+        sent.append((pid, signum))
+        if pid not in (ignore_term if signum == 15 else ignore_kill):
+            exit_process(pid)
+
+    def poll_ready(timeout_ms):
+        ready = watched - live
+        if not ready:
+            time.sleep(timeout_ms / 1000)
+        return [(pid, 1) for pid in ready]
+
+    poll = SimpleNamespace(
+        register=lambda pid, _events: watched.add(pid),
+        unregister=watched.remove,
+        poll=poll_ready,
+    )
+    monkeypatch.setattr(browser, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(browser, "_PROC", proc)
+    monkeypatch.setattr(browser, "_PROFILE_EXIT_TIMEOUT", 0.01)
+    monkeypatch.setattr(
+        browser,
+        "os",
+        SimpleNamespace(readlink=readlink, fsencode=os.fsencode, pidfd_open=int, close=Mock()),
+    )
+    monkeypatch.setattr(browser, "select", SimpleNamespace(poll=lambda: poll, POLLIN=1))
+    monkeypatch.setattr(
+        browser, "signal", SimpleNamespace(pidfd_send_signal=kill, SIGTERM=15, SIGKILL=9)
+    )
+    return SimpleNamespace(
+        add=add, exit=exit_process, live=live, sent=sent,
+        ignore_term=ignore_term, ignore_kill=ignore_kill,
+    )
+
+
+def _write_singletons(profile, lock):
+    paths = [profile / f"Singleton{name}" for name in ("Lock", "Cookie", "Socket")]
+    paths[0].write_text(lock)
+    for path in paths[1:]:
+        path.touch()
+    return paths
+
+
+@pytest.mark.parametrize("pid_reused", [False, True], ids=["dead-pid", "unrelated-local-pid"])
+async def test_old_hostname_lock_is_cleared_on_launch_and_close(
+    make_browser, existing_profile, chrome_processes, pid_reused
+):
+    manager, runtime = await make_browser(limit=1, browser_context_max_uses=1)
+    profile = existing_profile.resolve()
+    if pid_reused:
+        chrome_processes.add(41, profile.with_name(profile.name + "2"))
+    stale_lock = f"old-{socket.gethostname()}-41"
+    singletons = _write_singletons(profile, stale_lock)
+
+    async with manager.open_crawl(profile, DIRECT, line="direct"):
+        assert not any(path.exists() for path in singletons)
+        _write_singletons(profile, stale_lock)
+
+    assert not any(path.exists() for path in singletons)
+    assert chrome_processes.sent == []
+    assert manager._occupied == 0
+    async with asyncio.timeout(1), manager.open_crawl(profile, DIRECT, line="direct") as page:
+        assert page.context is runtime.contexts[1]
+
+
+async def test_launch_preserves_a_live_local_profile_owner(
+    make_browser, existing_profile, chrome_processes
+):
+    manager, runtime = await make_browser(limit=1)
+    profile = existing_profile.resolve()
+    singletons = _write_singletons(profile, f"{socket.gethostname()}-41")
+    chrome_processes.add(41, profile)
+
+    with pytest.raises(browser.BrowserLaunchError, match="Chrome profile is still in use"):
+        async with manager.open_crawl(profile, DIRECT, line="direct"):
+            pytest.fail("opened a profile that still has a local owner")
+
+    runtime.chromium.launch_persistent_context.assert_not_awaited()
+    assert chrome_processes.sent == []
+    assert all(path.exists() for path in singletons)
+    assert manager._occupied == 0
+
+
+@pytest.mark.parametrize("lock_present", [True, False], ids=["dead-owner-lock", "no-lock"])
+async def test_reaps_reparented_chrome_processes_before_releasing_the_profile(
+    make_browser, existing_profile, chrome_processes, lock_present
+):
+    manager, _ = await make_browser(limit=1, browser_context_max_uses=1)
+    profile = existing_profile.resolve()
+    owner, child, other_child, wrong_profile = 41, 42, 43, 44
+    async with manager.open_crawl(profile, DIRECT, line="direct") as page:
+        singletons = _write_singletons(profile, f"{socket.gethostname()}-{owner}")
+        chrome_processes.add(owner, profile)
+        chrome_processes.add(child, profile)
+        chrome_processes.add(other_child, profile, parent=owner)
+        chrome_processes.add(wrong_profile, profile.with_name(profile.name + "2"), parent=owner)
+        chrome_processes.ignore_term.add(child)
+        chrome_processes.exit(owner)
+        if not lock_present:
+            singletons[0].unlink()
+            page.context.close = AsyncMock(side_effect=BrowserError("driver close failed"))
+            page.context.closed.set()
+
+    assert set(chrome_processes.sent[:-1]) == {(child, 15), (other_child, 15)}
+    assert chrome_processes.sent[-1] == (child, 9)
+    assert chrome_processes.live == {wrong_profile}
+    assert not any(path.exists() for path in singletons)
+    assert manager._occupied == 0 and profile not in manager._borrowed
+
+
+@pytest.mark.parametrize("mode", ["close", "verify"])
+async def test_profile_cleanup_reaps_child_discovered_after_first_sweep(
+    make_browser, existing_profile, chrome_processes, monkeypatch, mode
+):
+    manager, _ = await make_browser(limit=1)
+    profile = existing_profile.resolve()
+    singletons = _write_singletons(profile, f"{socket.gethostname()}-40")
+    chrome_processes.add(41, profile)
+    chrome_processes.ignore_term.add(42)
+    send = browser.signal.pidfd_send_signal
+
+    def send_and_spawn(pid, signum):
+        send(pid, signum)
+        if pid == 41:
+            chrome_processes.add(42, profile)
+
+    monkeypatch.setattr(browser.signal, "pidfd_send_signal", send_and_spawn)
+    if mode == "verify":
+        manager._unreleased.add(profile)
+        await manager._recheck_profiles()
+    else:
+        await manager._release_profile(profile)
+
+    assert chrome_processes.sent == [(41, 15), (42, 15), (42, 9)]
+    assert not chrome_processes.live
+    assert profile not in manager._unreleased
+    assert not any(path.exists() for path in singletons)
+
+
+async def test_profile_and_slot_are_released_after_a_failed_kill_is_reverified(
+    make_browser, existing_profile, chrome_processes
+):
+    manager, runtime = await make_browser(limit=1, browser_context_max_uses=1)
+    profile = existing_profile.resolve()
+    async with manager.open_crawl(profile, DIRECT, line="direct"):
+        singletons = _write_singletons(profile, f"{socket.gethostname()}-41")
+        chrome_processes.add(41, profile)
+        chrome_processes.ignore_term.add(41)
+        chrome_processes.ignore_kill.add(41)
+
+    assert chrome_processes.sent == [(41, 15), (41, 9)]
+    assert manager._occupied == 1 and profile in manager._unreleased
+    async with asyncio.timeout(1):
+        with pytest.raises(BrowserError, match="无法确认 Chrome 已退出"):
+            async with manager.open_crawl(profile, DIRECT, line="direct"):
+                pytest.fail("reopened a profile with a live owner")
+        runtime.chromium.launch_persistent_context.assert_awaited_once()
+        other_profile = profile.with_name("unblocked")
+
+        async def borrow_other_profile():
+            async with manager.open_crawl(other_profile, DIRECT, line="direct"):
+                assert profile not in manager._unreleased
+
+        async with asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(borrow_other_profile())
+            await asyncio.sleep(0.03)
+            assert not waiting.done()
+            chrome_processes.exit(41)
+
+    assert manager._occupied == 0
+    assert not any(path.exists() for path in singletons)
+
+
 async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_session(
     make_browser, existing_profile, monkeypatch
 ):
@@ -549,6 +925,89 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
 
     async with manager.open_crawl(existing_profile, PROXY, line="line") as rebuilt:
         assert rebuilt.context is runtime.contexts[1]
+
+
+@pytest.mark.parametrize(
+    ("route", "allowed"),
+    [(DIRECT, False), (PROXY, False), (PROXY | {"dynamic": True}, True)],
+    ids=["direct", "static", "rola"],
+)
+async def test_strict_crawl_and_warm_require_a_dynamic_proxy_before_chrome(
+    make_browser, existing_profile, monkeypatch, route, allowed
+):
+    manager, runtime = await make_browser()
+    monkeypatch.setenv("VC_CRAWL_REQUIRE_DYNAMIC_PROXY", "true")
+    settings = Settings(_env_file=None, service_token="test", profile_root=existing_profile.parent)
+    scheduler = Scheduler(settings)
+    await scheduler._http.aclose()
+    outcomes = []
+
+    def respond(request):
+        if request.url.path == "/api/proxy-leases":
+            assert json.loads(request.content)["use"] == CRAWL
+            return httpx.Response(
+                200,
+                json={"lease": {"lease_id": "lease", "line": "line", "route": route}},
+            )
+        assert request.url.path == "/api/proxy-leases/lease/release"
+        outcomes.append(json.loads(request.content)["outcome"])
+        return httpx.Response(204)
+
+    pool = IdentityPool(settings, Mock(), scheduler, manager)
+    session = Session({"tt_chain_token": "token"}, "ua", "146")
+    identity = Identity(
+        existing_profile.name, browser="146", warmed_at=time.time(), session=session
+    )
+    pool.browser = identity.browser
+    pool.identities[identity.id] = identity
+    profile = tiktok_client.CreatorProfile(
+        unique_id="test",
+        nickname="Test",
+        sec_uid="sec-test",
+        user_id="1",
+        signature=None,
+        private=False,
+        follower_count=10,
+        heart_count=20,
+        video_count=0,
+        status_code=0,
+    )
+    profile_fetch = AsyncMock(return_value=profile)
+    creator_fetch = AsyncMock(return_value=[])
+    monkeypatch.setattr(tiktok_client.ProfileClient, "fetch", profile_fetch)
+    monkeypatch.setattr(tiktok_client.CreatorListingClient, "fetch_items", creator_fetch)
+    monkeypatch.setattr(identities, "session_of", AsyncMock(return_value=session))
+    crawler = crawl.Crawler(pool, scheduler, manager)
+    body = {
+        "creator": {"handle": "test"},
+        "cutoff": "2026-12-02T00:00:00+00:00",
+        "max_works": 5,
+    }
+    task = ClaimedTask("task", 1, "crawl_creator", "attempt", body)
+
+    async with httpx.AsyncClient(
+        base_url=settings.scheduler_url, transport=httpx.MockTransport(respond)
+    ) as client:
+        scheduler._http = client
+        if allowed:
+            assert (await crawler(task))["conclusion"] == "ok"
+            assert await pool._warm(identity)
+            profile_fetch.assert_awaited_once()
+            creator_fetch.assert_awaited_once()
+            [warm_page] = identities.session_of.await_args.args
+            warm_page.wait_for_selector.assert_awaited_once_with(
+                f"#{tiktok.DATA_ID}", state="attached", timeout=identities.WARM_TIMEOUT
+            )
+            assert runtime.chromium.launch_persistent_context.await_count == 1
+        else:
+            for operation in (lambda: crawler(task), lambda: pool._warm(identity)):
+                with pytest.raises(Wait, match="VC_CRAWL_REQUIRE_DYNAMIC_PROXY") as wait:
+                    await operation()
+                assert wait.value.use == CRAWL
+            runtime.chromium.launch_persistent_context.assert_not_awaited()
+            assert not runtime.forwarders and not identity.busy
+            profile_fetch.assert_not_awaited()
+            assert outcomes == ["unused", "unused"]
 
 
 def test_browser_settings_read_env_and_reject_blocking_core_resources(monkeypatch):

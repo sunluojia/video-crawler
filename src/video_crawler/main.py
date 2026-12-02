@@ -3,9 +3,13 @@
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable, Coroutine
 from functools import partial
 from importlib.metadata import version
 from logging.handlers import RotatingFileHandler
+from socket import socket
+from types import FrameType
+from typing import Any
 
 import httpx
 import uvicorn
@@ -32,6 +36,45 @@ log = logging.getLogger("video_crawler")
 EVENTS, EVENT_ACTOR = "crawler.events", "crawler_event"
 VERSION = version("video-crawler")
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+class CrawlerServer(uvicorn.Server):
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        stop_claiming: Callable[[], None],
+        cleanup: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        super().__init__(config)
+        self._stop_claiming = stop_claiming
+        self._cleanup = cleanup
+        self._cleanup_task: asyncio.Task[None] | None = None
+
+    def _start_cleanup(self) -> asyncio.Task[None]:
+        if self._cleanup_task is None:
+            self._stop_claiming()
+            self._cleanup_task = asyncio.create_task(self._cleanup())
+        return self._cleanup_task
+
+    def request_exit(self) -> None:
+        self._start_cleanup()
+        self.should_exit = True
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        super().handle_exit(sig, frame)
+        self._stop_claiming()
+        # Schedule task creation outside the signal handler so repeated signals cannot reenter it.
+        asyncio.get_running_loop().call_soon(self._start_cleanup)
+
+    async def finish_cleanup(self) -> None:
+        await asyncio.shield(self._start_cleanup())
+
+    async def _serve(self, sockets: list[socket] | None = None) -> None:
+        try:
+            await super()._serve(sockets)
+        finally:
+            # Uvicorn's public serve() can re-raise SIGTERM as soon as _serve() returns.
+            await self.finish_cleanup()
 
 
 async def heartbeat(
@@ -89,7 +132,7 @@ async def serve(settings: Settings) -> None:
         redis = resources.enter_context(
             Redis.from_url(settings.redis_url, socket_connect_timeout=3, socket_timeout=3)
         )
-        await _serve(settings, redis)
+        await _serve(settings, redis, resources.close)
 
 
 async def publish_event(broker: RedisBroker, item: dict) -> None:
@@ -97,7 +140,7 @@ async def publish_event(broker: RedisBroker, item: dict) -> None:
     await asyncio.to_thread(broker.enqueue, message)
 
 
-async def _serve(settings: Settings, redis: Redis) -> None:
+async def _serve(settings: Settings, redis: Redis, close_resources: Callable[[], None]) -> None:
     preextractor = Preextractor(settings) if settings.preextract_media else None
     materials = None
     if settings.material_dir:
@@ -137,6 +180,7 @@ async def _serve(settings: Settings, redis: Redis) -> None:
         range_min_bytes=settings.download_range_min_bytes,
         preextractor=preextractor,
         materials=materials,
+        material_move_concurrency=settings.deliver_concurrency,
         min_free=int(settings.min_free_disk_gb * 1024**3),
     )
     broker = RedisBroker(client=redis)
@@ -152,13 +196,49 @@ async def _serve(settings: Settings, redis: Redis) -> None:
         available_crawl_identities=lambda: len(pool.available_for_crawl()),
         settings=settings,
         cached_download=downloader.has_cached_media,
+        downloader=downloader,
         publish=partial(publish_event, broker),
     )
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(ignore_resets)
 
     token = settings.service_token.get_secret_value()
-    server = uvicorn.Server(
+    await browsers.start()
+    pool_size = settings.browser_context_pool_size if settings.reuse_browser_context else 0
+    claim_loop = asyncio.create_task(runner.run())
+    background = [
+        claim_loop,
+        asyncio.create_task(pool.run()),
+        asyncio.create_task(pool.persist_loop()),
+        asyncio.create_task(
+            heartbeat(scheduler, settings.url, runner, pool, browsers, pool_size=pool_size)
+        ),
+    ]
+
+    async def cleanup() -> None:
+        try:
+            # 下载、预抽取和完成回调排空期间继续续租，超时再回收剩余尝试。
+            try:
+                await runner.shutdown(claim_loop, settings.shutdown_grace_seconds)
+            finally:
+                for job in background[1:]:
+                    job.cancel()
+                await asyncio.gather(*background[1:], return_exceptions=True)
+            await pool.persist()
+        except RedisError as error:
+            log.warning("退出时身份元数据写入 Redis 失败：%s", error)
+        finally:
+            try:
+                await crawler.close()
+                await browsers.stop()
+            finally:
+                try:
+                    with contextlib.suppress(httpx.HTTPError):
+                        await scheduler.withdraw()
+                finally:
+                    close_resources()
+
+    server = CrawlerServer(
         uvicorn.Config(
             control_api(
                 token,
@@ -171,43 +251,23 @@ async def _serve(settings: Settings, redis: Redis) -> None:
             ),
             host=settings.host,
             port=settings.port,
-        )
-    )
-    await browsers.start()
-    pool_size = settings.browser_context_pool_size if settings.reuse_browser_context else 0
-    background = [
-        asyncio.create_task(runner.run()),
-        asyncio.create_task(pool.run()),
-        asyncio.create_task(pool.persist_loop()),
-        asyncio.create_task(
-            heartbeat(scheduler, settings.url, runner, pool, browsers, pool_size=pool_size)
         ),
-    ]
+        runner.stop_claiming,
+        cleanup,
+    )
 
     def stopped(job: asyncio.Task) -> None:
         """后台循环出错停下时整个程序退出：设备显示离线、由重启策略拉起，而不是在线却不干活。"""
         if not job.cancelled() and (error := job.exception()):
             log.critical("后台循环出错停止，程序退出", exc_info=error)
-            server.should_exit = True
+            server.request_exit()
 
     for job in background:
         job.add_done_callback(stopped)
     try:
         await server.serve()
     finally:
-        # 停止续租，调度中心回收未完成的尝试，已入队的事件继续由 Redis 投递。
-        try:
-            for job in background:
-                job.cancel()
-            await asyncio.gather(*background, *runner.stop(), return_exceptions=True)
-            await pool.persist()
-        except RedisError as error:
-            log.warning("退出时身份元数据写入 Redis 失败：%s", error)
-        finally:
-            await crawler.close()
-            await browsers.stop()
-        with contextlib.suppress(httpx.HTTPError):
-            await scheduler.withdraw()
+        await server.finish_cleanup()
     if any(not job.cancelled() and job.exception() for job in background):
         raise SystemExit(1)  # 出错退出，重启策略据此拉起
 

@@ -7,14 +7,24 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import select
+import signal
+import socket
+import sys
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
+from math import ceil
 from operator import itemgetter
 from pathlib import Path
+from time import monotonic
+from typing import Literal
+from urllib.parse import urljoin
 
+from patchright._impl._errors import TargetClosedError
 from patchright.async_api import BrowserContext, Page, Playwright, Route, async_playwright
 from patchright.async_api import Error as BrowserError
 
@@ -29,10 +39,124 @@ from video_crawler.settings import (
 
 log = logging.getLogger(__name__)
 BLANK = "about:blank"
+_PROC = Path("/proc")
+_PROFILE_EXIT_TIMEOUT = 2.0
+
+
+class BrowserLaunchError(BrowserError):
+    """Chrome failed locally before handing off a page."""
+
+    proxy_probed = False
+
+
+def _profile_lock(profile: Path) -> str | None:
+    with suppress(FileNotFoundError):
+        return os.readlink(profile / "SingletonLock")
+    return None
+
+
+def _uses_chrome_profile(process: Path, profile: bytes) -> bool:
+    with suppress(FileNotFoundError, ProcessLookupError):
+        args = (process / "cmdline").read_bytes().split(b"\0")[1:]
+        if b"--user-data-dir=" + profile in args:
+            executable = Path(os.readlink(process / "exe")).name.removesuffix(" (deleted)")
+            return executable in {"chrome", "chromium", "chromium-browser"}
+    return False
+
+
+def _process_stat(process: Path) -> list[bytes]:
+    # comm is parenthesized and can contain spaces or a closing parenthesis.
+    return (process / "stat").read_bytes().rpartition(b") ")[2].split()
+
+
+def _profile_processes(profile: bytes, owner: str) -> dict[str, bytes]:
+    matching = {}
+    for stat in _PROC.glob("[0-9]*/stat"):
+        process = stat.parent
+        try:
+            fields = _process_stat(process)
+            if _uses_chrome_profile(process, profile):
+                matching[process.name] = fields[19]  # starttime, to detect PID reuse
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            if process.name == owner:
+                raise
+    return matching
+
+
+def _terminate_profile_processes(pids: dict[str, bytes], profile: bytes) -> None:
+    poll = select.poll()
+    with ExitStack() as handles:
+        remaining = set()
+        for pid, started in pids.items():
+            with suppress(FileNotFoundError, ProcessLookupError):
+                fd = os.pidfd_open(int(pid))
+                handles.callback(os.close, fd)
+                process = _PROC / pid
+                if _process_stat(process)[19] == started and _uses_chrome_profile(process, profile):
+                    poll.register(fd, select.POLLIN)
+                    remaining.add(fd)
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            for fd in remaining:
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(fd, signum)
+            deadline = monotonic() + _PROFILE_EXIT_TIMEOUT
+            while remaining:
+                for fd, _ in poll.poll(max(0, ceil((deadline - monotonic()) * 1000))):
+                    poll.unregister(fd)
+                    remaining.remove(fd)
+                if monotonic() >= deadline:
+                    break
+        if remaining:
+            raise OSError("Chrome did not exit after SIGKILL")
+
+
+def _clean_profile(profile: Path, *, mode: Literal["launch", "close", "verify"]) -> None:
+    lock = _profile_lock(profile)
+    host, _, pid = (lock or "").rpartition("-")
+    owner = pid if host == socket.gethostname() else ""
+    profile_arg = os.fsencode(profile)
+    for sweep in range(3):  # At most two termination passes, then verify again.
+        matching = _profile_processes(profile_arg, owner)
+        if _profile_lock(profile) not in (None, lock):
+            raise OSError("Chrome profile lock changed during cleanup")
+        if not matching:
+            break
+        if sweep == 2 or (mode != "close" and owner in matching):
+            raise OSError("Chrome profile is still in use")
+        _terminate_profile_processes(matching, profile_arg)
+    for name in ("SingletonCookie", "SingletonSocket", "SingletonLock"):
+        (profile / name).unlink(missing_ok=True)
+
+
+def _route_retired(error: BrowserError) -> bool:
+    message = error.message
+    return (
+        isinstance(error, TargetClosedError)
+        or "Route is already handled!" in message
+        or "Target page, context or browser has been closed" in message
+    )
+
+
+async def _finish_route(route: Route, *, blocked: bool) -> None:
+    try:
+        await (route.abort() if blocked else route.continue_())
+        return
+    except BrowserError as error:
+        if not _route_retired(error):
+            raise
+    # Unrouting can settle the driver route first. Finish the Python callback's handling future.
+    try:
+        await route.fallback()
+    except BrowserError as error:
+        if not _route_retired(error):
+            raise
 
 
 def _route_key(route: dict, line: str) -> tuple[str, bytes]:
-    return line, sha256(json.dumps(route, sort_keys=True).encode()).digest()
+    config = {key: value for key, value in route.items() if key != "_traffic"}
+    return line, sha256(json.dumps(config, sort_keys=True).encode()).digest()
 
 
 @dataclass
@@ -55,6 +179,7 @@ class _HotContext:
     blank: Page
     resources: AsyncExitStack
     route_key: tuple[str, bytes]
+    relay_route: dict
     uses: int = 0
     failed: bool = False
     idle_timer: asyncio.TimerHandle | None = None
@@ -102,7 +227,10 @@ class Browsers:
         self._idle_ttl = browser_context_idle_ttl_seconds
         # 资料目录对应身份。采集、预热和取链都按目录互斥，切换代理时也一样。
         self._borrowed: set[Path] = set()
+        self._unreleased: set[Path] = set()
+        self._recheck_lock = asyncio.Lock()
         self._hot: dict[Path, _HotContext] = {}
+        self._crawl_blocked: dict[Page, int] = {}
         self._warm_headless = warm_headless
         """预热（只拿 Cookie）可以用无头：实测 5.6–7.9 秒就能拿到 tt_chain_token。
         采集作品必须保留有界面：同一个资料目录、同一条线路，无头拿作品接口返回 403，
@@ -125,7 +253,7 @@ class Browsers:
 
     async def resize(self, limit: int) -> None:
         self.limit = limit
-        excess = self._open - self._closing_count() - limit
+        excess = self._occupied - self._closing_count() - limit
         if excess > 0:
             for key, hot in self._oldest_idle()[:excess]:
                 self._close_hot(key, hot)
@@ -149,14 +277,24 @@ class Browsers:
     def _closing_count(self) -> int:
         return sum(hot.closing is not None for hot in self._hot.values())
 
+    @property
+    def _occupied(self) -> int:
+        return self._open + len(self._unreleased)
+
     @asynccontextmanager
     async def _slot(self) -> AsyncIterator[None]:
         """空闲 Chrome 也占槽；有新的使用者时，先腾出最久未用的槽位。"""
         # 即使停了采集和预热，已领任务仍需要一个槽完成下载取链等操作。
-        while not self._stopping and self._open >= (limit := max(1, self.limit)):
-            if self._open - self._closing_count() >= limit and (idle := self._oldest_idle()):
+        while not self._stopping and self._occupied >= (limit := max(1, self.limit)):
+            if self._unreleased:
+                await self._recheck_profiles()
+                if self._stopping or self._occupied < (limit := max(1, self.limit)):
+                    continue
+            if self._occupied - self._closing_count() >= limit and (idle := self._oldest_idle()):
                 self._close_hot(*idle[0])
-            await self._wait_for_change()
+            with suppress(TimeoutError):
+                async with asyncio.timeout(_PROFILE_EXIT_TIMEOUT if self._unreleased else None):
+                    await self._wait_for_change()
         if self._stopping:
             raise BrowserError("浏览器正在停止")
         self._open += 1
@@ -218,7 +356,7 @@ class Browsers:
         try:
             await hot.resources.aclose()
         except (BrowserError, OSError) as error:
-            log.warning("crawl_context_close_failed error=%s", type(error).__name__)
+            log.warning("crawl_context_close_failed error=%s", error)
         finally:
             del self._hot[key]
             self._changed.set()
@@ -233,19 +371,70 @@ class Browsers:
         finally:
             await browser.close()
 
+    async def _recheck_profiles(self) -> None:
+        async with self._recheck_lock:
+            for profile in tuple(self._unreleased):
+                with suppress(OSError):
+                    await self._check_profile(profile, mode="verify")
+                    self._unreleased.remove(profile)
+                    self._changed.set()
+
+    async def _check_profile(
+        self, profile: Path, *, mode: Literal["launch", "close", "verify"]
+    ) -> None:
+        # Finish any in-flight singleton cleanup before the caller releases the profile.
+        check = asyncio.create_task(asyncio.to_thread(_clean_profile, profile, mode=mode))
+        try:
+            await asyncio.shield(check)
+        except asyncio.CancelledError:
+            await asyncio.gather(check, return_exceptions=True)
+            raise
+
+    async def _launch_context(self, profile: Path, **options) -> BrowserContext:
+        if sys.platform == "linux":
+            try:
+                await self._check_profile(profile, mode="launch")
+            except OSError as error:
+                raise BrowserLaunchError(f"无法准备 Chrome 资料目录 {profile}：{error}") from error
+        try:
+            return await self._playwright.chromium.launch_persistent_context(
+                str(profile), **options
+            )
+        except BrowserError as error:
+            message = error.message.lower()
+            if "net::err_" not in message and any(
+                marker in message
+                for marker in (
+                    "profile is already in use",
+                    "executable doesn't exist",
+                    f"chromium distribution '{self._channel.lower()}' is not found",
+                    "failed to launch:",
+                    "failed to launch the browser process",
+                )
+            ):
+                raise BrowserLaunchError(error.message) from error
+            raise
+
     @asynccontextmanager
     async def _persistent_context(
         self, profile: Path, route: dict, *, headless: bool = False
     ) -> AsyncIterator[BrowserContext]:
+        if profile in self._unreleased:
+            await self._recheck_profiles()
+            if profile in self._unreleased:
+                raise BrowserLaunchError(f"无法确认 Chrome 已退出：{profile}")
         async with self._slot(), browser_proxy(route) as proxy:
             options: dict = {}
+            dynamic = route.get("dynamic") is True
+            if dynamic:
+                options["service_workers"] = "block"
             if proxy is None:
                 options["args"] = ["--no-proxy-server"]  # 直连线路也忽略系统代理和 PAC
             if headless:
                 options["user_agent"] = await self._headless_agent()
             launch = asyncio.create_task(
-                self._playwright.chromium.launch_persistent_context(
-                    str(profile),
+                self._launch_context(
+                    profile,
                     channel=self._channel,
                     headless=headless,
                     no_viewport=True,
@@ -255,20 +444,50 @@ class Browsers:
             )
             try:
                 context = await asyncio.shield(launch)
+            except BrowserLaunchError as error:
+                error.proxy_probed = (
+                    route["kind"] != "direct" and (route.get("protocol") or "auto") == "auto"
+                )
+                raise
             except asyncio.CancelledError:
                 # 启动命令已经交给驱动，先收回 Chrome 才能再借同一个资料目录。
                 with suppress(BrowserError, OSError):
-                    await (await launch).close()
+                    await self._close_context(await launch, profile, dynamic=dynamic)
                 raise
             try:
+                if dynamic:
+                    await context.route("**/*", self._filter_media)
                 yield context
             finally:
-                close = asyncio.create_task(context.close())
-                try:
-                    await asyncio.shield(close)
-                except asyncio.CancelledError:
-                    await asyncio.gather(close, return_exceptions=True)
-                    raise
+                await self._close_context(context, profile, dynamic=dynamic)
+
+    async def _close_context(
+        self, context: BrowserContext, profile: Path, *, dynamic: bool
+    ) -> None:
+        closing = asyncio.create_task(self._dispose_context(context, profile, dynamic=dynamic))
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            await asyncio.gather(closing, return_exceptions=True)
+            raise
+
+    async def _dispose_context(
+        self, context: BrowserContext, profile: Path, *, dynamic: bool
+    ) -> None:
+        async with AsyncExitStack() as stack:
+            if sys.platform == "linux":
+                stack.push_async_callback(self._release_profile, profile)
+            stack.push_async_callback(context.close)
+            if dynamic:
+                with suppress(TargetClosedError):
+                    await context.unroute_all(behavior="ignoreErrors")
+
+    async def _release_profile(self, profile: Path) -> None:
+        try:
+            await self._check_profile(profile, mode="close")
+        except OSError:
+            self._unreleased.add(profile)
+            raise
 
     @asynccontextmanager
     async def open(
@@ -279,9 +498,11 @@ class Browsers:
             if hot is not None:
                 await asyncio.shield(self._close_hot(key, hot))
             async with self._persistent_context(
-                profile, route, headless=self._warm_headless and warming
+                key, route, headless=self._warm_headless and warming
             ) as context:
-                yield context.pages[0] if context.pages else await context.new_page()
+                page = context.pages[0] if context.pages else await context.new_page()
+                await self._guard_media_responses(page, dynamic=route.get("dynamic") is True)
+                yield page
 
     @asynccontextmanager
     async def open_crawl(self, profile: Path, route: dict, *, line: str) -> AsyncIterator[Page]:
@@ -291,21 +512,25 @@ class Browsers:
             if self._reuse_context
             else self.open(profile, route)
         )
-        async with acquire as page, self._crawl_resources(page):
+        dynamic = route.get("dynamic") is True
+        async with acquire as page, self._crawl_resources(page, dynamic=dynamic):
             yield page
 
     async def _new_hot(
-        self, key: Path, profile: Path, route: dict, route_key: tuple[str, bytes]
+        self, key: Path, route: dict, route_key: tuple[str, bytes]
     ) -> _HotContext:
         async with AsyncExitStack() as resources:
-            context = await resources.enter_async_context(self._persistent_context(profile, route))
+            relay_route = route.copy()
+            context = await resources.enter_async_context(
+                self._persistent_context(key, relay_route)
+            )
             blank = next((page for page in context.pages if page.url == BLANK), None)
             if blank is None:
                 blank = await context.new_page()
             await self._close_other_tabs(context, blank)
             if self._stopping:
                 raise BrowserError("浏览器正在停止")
-            hot = _HotContext(context, blank, resources.pop_all(), route_key)
+            hot = _HotContext(context, blank, resources.pop_all(), route_key, relay_route)
             self._hot[key] = hot
 
         def disconnected(_: BrowserContext) -> None:
@@ -323,7 +548,11 @@ class Browsers:
                 await asyncio.shield(self._close_hot(key, hot))
                 hot = None
             if hot is None:
-                hot = await self._new_hot(key, profile, route, route_key)
+                hot = await self._new_hot(key, route, route_key)
+            else:
+                traffic = hot.relay_route["_traffic"] = route.get("_traffic")
+                if traffic is not None:
+                    traffic.start()
             hot.uses += 1
 
             def crashed(_: Page) -> None:
@@ -333,6 +562,7 @@ class Browsers:
                 page = await hot.context.new_page()
                 page.on("crash", crashed)
                 try:
+                    await self._guard_media_responses(page, dynamic=route.get("dynamic") is True)
                     yield page
                 finally:
                     page.remove_listener("crash", crashed)
@@ -349,7 +579,11 @@ class Browsers:
         try:
             if not self._stopping and hot.healthy and hot.uses < self._max_uses:
                 await self._close_other_tabs(hot.context, hot.blank)
-                keep = hot.healthy and self._open <= self.limit and hot.context.pages == [hot.blank]
+                keep = (
+                    hot.healthy
+                    and self._occupied <= self.limit
+                    and hot.context.pages == [hot.blank]
+                )
         except BrowserError:
             pass  # 标签页关闭失败时直接回收整个 Chrome。
         finally:
@@ -366,26 +600,91 @@ class Browsers:
             if page is not blank:
                 await page.close()
 
+    @staticmethod
+    async def _guard_media_responses(page: Page, *, dynamic: bool) -> None:
+        if not dynamic:
+            return
+        # 路由只拦截初始请求。响应头拦截也能阻止浏览器跟随到媒体地址。
+        cdp = await page.context.new_cdp_session(page)
+
+        async def check_headers(event: dict) -> None:
+            request_id = event["requestId"]
+            status = event.get("responseStatusCode", 0)
+            headers = {
+                header["name"].lower(): header["value"]
+                for header in event.get("responseHeaders", [])
+            }
+            kind = headers.get("content-type", "").partition(";")[0].strip().lower()
+            url = event["request"]["url"]
+            blocked = kind.startswith(("video/", "audio/")) or tiktok.is_media_url(url)
+            if not blocked and 300 <= status < 400 and (location := headers.get("location")):
+                with suppress(ValueError):
+                    blocked = tiktok.is_media_url(urljoin(url, location))
+            with suppress(BrowserError):  # 标签页关闭时，已拦截的请求也会被关闭。
+                if blocked:
+                    await cdp.send(
+                        "Fetch.failRequest",
+                        {"requestId": request_id, "errorReason": "BlockedByClient"},
+                    )
+                else:
+                    await cdp.send("Fetch.continueResponse", {"requestId": request_id})
+
+        async def detach(_: Page) -> None:
+            cdp.remove_listener("Fetch.requestPaused", check_headers)
+            with suppress(BrowserError):  # Chrome 可能已经随标签页关闭分离会话。
+                await cdp.detach()
+
+        cdp.on("Fetch.requestPaused", check_headers)
+        page.once("close", detach)
+        await cdp.send(
+            "Fetch.enable",
+            {
+                "patterns": [
+                    {"resourceType": kind, "requestStage": "Response"}
+                    for kind in ("Document", "Fetch", "XHR", "Media", "Other")
+                ]
+            },
+        )
+
+    async def _filter_media(self, route: Route) -> None:
+        request = route.request
+        resource_type = request.resource_type
+        page = None
+        if self._crawl_blocked and resource_type in self._blocked_resource_types:
+            # A popup's first navigation can be routed before it has a Page/Frame.
+            with suppress(BrowserError):
+                page = request.frame.page
+        if page is not None and page in self._crawl_blocked:
+            self._crawl_blocked[page] += 1
+            blocked = True
+        else:
+            blocked = resource_type == "media" or (
+                resource_type in {"document", "fetch", "xhr"} and tiktok.is_media_url(request.url)
+            )
+        await _finish_route(route, blocked=blocked)
+
     @asynccontextmanager
-    async def _crawl_resources(self, page: Page) -> AsyncIterator[None]:
+    async def _crawl_resources(self, page: Page, *, dynamic: bool) -> AsyncIterator[None]:
         enabled = bool(self._blocked_resource_types)
         blocked = 0
 
         async def filter_resource(route: Route) -> None:
             nonlocal blocked
-            if route.request.resource_type in self._blocked_resource_types:
-                blocked += 1
-                await route.abort()
-            else:
-                await route.continue_()
+            block = route.request.resource_type in self._blocked_resource_types
+            blocked += block
+            await _finish_route(route, blocked=block)
 
         try:
-            if enabled:
+            if enabled and dynamic:
+                self._crawl_blocked[page] = 0
+            elif enabled:
                 await page.route("**/*", filter_resource)
             yield
         finally:
-            if enabled:
-                with suppress(BrowserError):
+            if enabled and dynamic:
+                blocked = self._crawl_blocked.pop(page)
+            elif enabled:
+                with suppress(TargetClosedError):
                     await page.unroute_all(behavior="ignoreErrors")
             log.info("crawl_resources enabled=%s blocked=%d", enabled, blocked)
 

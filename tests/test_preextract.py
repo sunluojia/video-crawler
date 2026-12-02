@@ -182,8 +182,9 @@ async def test_serve_writes_preextract_metrics_without_the_cli(tmp_path, monkeyp
     logger = preextract.upload_metrics
     before = logger.handlers.copy(), logger.level
 
-    async def emit(_settings, _redis):
+    async def emit(_settings, _redis, close_resources):
         logger.info("pre-extract upload finished")
+        close_resources()
 
     monkeypatch.setattr(main, "_serve", emit)
     await main.serve(settings(data_dir=tmp_path, preextract_media=enabled))

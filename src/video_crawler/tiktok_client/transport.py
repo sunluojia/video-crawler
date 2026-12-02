@@ -33,9 +33,12 @@ class ListingFailure(Retry):
         reason: str,
         line: str | None = None,
         result: Literal["empty_response", "read_failed"] = "read_failed",
+        *,
+        fast_retry: bool = False,
     ) -> None:
         super().__init__(reason, line)
         self.result = result
+        self.fast_retry = fast_retry or result == "empty_response"
 
 
 class BrowserFallbackNeeded(Retry):

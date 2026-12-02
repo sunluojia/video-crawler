@@ -153,7 +153,7 @@ async def test_both_round_records_counts_and_keeps_partial_results(
 async def test_api_probe_captures_once_and_reuses_the_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    browser = MagicMock(start=AsyncMock(), stop=AsyncMock())
+    browser = MagicMock(start=AsyncMock(), resize=AsyncMock(), stop=AsyncMock())
     browsers = Mock(return_value=browser)
     capture = AsyncMock(return_value=(TEMPLATE, Session(COOKIES, AGENT, "146")))
     sleep = AsyncMock()
@@ -176,6 +176,7 @@ async def test_api_probe_captures_once_and_reuses_the_session(
     assert results == rounds
     browsers.assert_called_once_with("chromium")
     browser.start.assert_awaited_once()
+    browser.resize.assert_awaited_once_with(1)
     page = browser.open_crawl.return_value.__aenter__.return_value
     capture.assert_awaited_once_with(page, HANDLE)
     profile = browser.open_crawl.call_args.args[0]
@@ -211,7 +212,7 @@ async def test_api_probe_captures_once_and_reuses_the_session(
 async def test_capture_failure_stops_browser_and_keeps_specified_profile(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    browser = MagicMock(start=AsyncMock(), stop=AsyncMock())
+    browser = MagicMock(start=AsyncMock(), resize=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(probe, "Browsers", Mock(return_value=browser))
     monkeypatch.setattr(
         probe.tiktok_client, "capture_listing_template", AsyncMock(side_effect=Retry("no template"))

@@ -83,6 +83,8 @@ def _route_for_proxy(proxy: str | None) -> dict[str, object]:
     if proxy is None:
         return {"kind": "direct"}
     url = urlsplit(proxy)
+    if not url.scheme or not url.hostname or url.port is None:
+        raise ValueError(f"代理地址缺少协议、主机或端口：{proxy}")
     return {
         "kind": "proxy",
         "protocol": url.scheme,
@@ -94,9 +96,13 @@ def _route_for_proxy(proxy: str | None) -> dict[str, object]:
 
 
 async def run_probe_round(
-    round_no: int, *,
-    handle: str, listing: Literal["creator", "api", "both"],
-    proxy: str | None, user_agent: str, cookies: Mapping[str, str] | None = None,
+    round_no: int,
+    *,
+    handle: str,
+    listing: Literal["creator", "api", "both"],
+    proxy: str | None,
+    user_agent: str,
+    cookies: Mapping[str, str] | None = None,
     template: tiktok_client.ListingTemplate | None = None,
 ) -> ProbeRound:
     started = monotonic()
@@ -104,8 +110,12 @@ async def run_probe_round(
     try:
         creator = await ProfileClient(user_agent, cookies=cookies, proxy=proxy).fetch(handle)
         result = replace(
-            result, profile_ok=True, status_code=creator.status_code, sec_uid=creator.sec_uid,
-            follower_count=creator.follower_count, video_count=creator.video_count,
+            result,
+            profile_ok=True,
+            status_code=creator.status_code,
+            sec_uid=creator.sec_uid,
+            follower_count=creator.follower_count,
+            video_count=creator.video_count,
         )
         if creator.is_gone or creator.is_private:
             raise Retry(f"账号状态不可采集（statusCode={creator.status_code}）")
@@ -133,10 +143,14 @@ async def run_probe_round(
 
 
 async def run_probe(
-    *, handle: str, listing: Literal["creator", "api", "both"] = "creator",
+    *,
+    handle: str,
+    listing: Literal["creator", "api", "both"] = "creator",
     proxy: str | None = None,
-    rounds: int = 1, round_delay: float = 0.0,
-    profile_dir: Path | None = None, chrome_channel: str = "chrome",
+    rounds: int = 1,
+    round_delay: float = 0.0,
+    profile_dir: Path | None = None,
+    chrome_channel: str = "chrome",
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> list[ProbeRound]:
     template: tiktok_client.ListingTemplate | None = None
@@ -147,6 +161,7 @@ async def run_probe(
             browsers = Browsers(chrome_channel)
             try:
                 await browsers.start()
+                await browsers.resize(1)
                 async with browsers.open_crawl(Path(profile), route, line="probe") as page:
                     template, session = await tiktok_client.capture_listing_template(page, handle)
                     user_agent, cookies = session.user_agent, session.cookies
@@ -158,8 +173,13 @@ async def run_probe(
         if round_no > 1 and round_delay > 0:
             await asyncio.sleep(round_delay)
         result = await run_probe_round(
-            round_no, handle=handle, listing=listing, proxy=proxy,
-            user_agent=user_agent, cookies=cookies, template=template,
+            round_no,
+            handle=handle,
+            listing=listing,
+            proxy=proxy,
+            user_agent=user_agent,
+            cookies=cookies,
+            template=template,
         )
         results.append(result)
     return results
@@ -194,11 +214,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary = " ".join(f"{key}={value}" for key, value in result.items())
             print(json.dumps(result, ensure_ascii=False) if args.json else summary)
             return 0 if result["ok"] else 1
-        results = asyncio.run(run_probe(
-            handle=args.handle, listing=args.listing, proxy=args.proxy,
-            rounds=args.rounds, round_delay=args.round_delay,
-            profile_dir=args.profile_dir, chrome_channel=args.chrome_channel,
-        ))
+        results = asyncio.run(
+            run_probe(
+                handle=args.handle,
+                listing=args.listing,
+                proxy=args.proxy,
+                rounds=args.rounds,
+                round_delay=args.round_delay,
+                profile_dir=args.profile_dir,
+                chrome_channel=args.chrome_channel,
+            )
+        )
     except (BrowserError, Retry, Wait, OSError, ValueError) as error:
         failure = {"ok": False, "error": str(error)}
         print(json.dumps(failure, ensure_ascii=False) if args.json else f"Probe failed: {error}")

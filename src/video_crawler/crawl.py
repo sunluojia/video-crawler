@@ -100,9 +100,12 @@ class Crawler:
         def note_response(status: int, content_bytes: int | None) -> None:
             if status == 200 and content_bytes is not None:
                 self._pool.note("list", content_bytes > 0)
-            response = dict(
-                identity_id=identity.id, line=line, status=status, content_bytes=content_bytes
-            )
+            response = {
+                "identity_id": identity.id,
+                "line": line,
+                "status": status,
+                "content_bytes": content_bytes,
+            }
             log.info("listing_response %s", json.dumps(response))
 
         def update_progress(pages: int, works: int) -> None:
@@ -175,16 +178,24 @@ class Crawler:
                     template, referer=f"https://www.tiktok.com/@{handle}", proxy=proxy
                 )
                 _, works = await tiktok_client.read_post_listing(
-                    client, listing, sec_uid=creator.sec_uid, line=line,
-                    on_page=update_progress, on_response=note_response,
+                    client,
+                    listing,
+                    sec_uid=creator.sec_uid,
+                    line=line,
+                    on_page=update_progress,
+                    on_response=note_response,
                 )
             except tiktok_client.BrowserFallbackNeeded:
                 self._templates.pop(identity.id, None)
                 listing = start_listing()
                 async with self._browsers.open_crawl(path, lease.route, line=line) as page:
                     fallback = await tiktok_client.read_listing_via_browser(
-                        page, handle, listing, line=line,
-                        on_page=update_progress, on_response=note_response,
+                        page,
+                        handle,
+                        listing,
+                        line=line,
+                        on_page=update_progress,
+                        on_response=note_response,
                     )
                     conclusion, works, refreshed_session = fallback
                 if conclusion == "login_required":

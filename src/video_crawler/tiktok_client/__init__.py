@@ -44,16 +44,14 @@ from video_crawler.tiktok_client.signing import (
 )
 from video_crawler.tiktok_client.transport import (
     BrowserFallbackNeeded,
-    CrawlWait,
     HttpResponse,
     HttpSession,
     HttpSessionPool,
+    HttpStatusError,
     ListingFailure,
     async_get,
     cookie_header,
-    http_wait_for_status,
     proxy_connection_error,
-    retry_after_seconds,
 )
 
 __all__ = [
@@ -68,13 +66,13 @@ __all__ = [
     "USER_GONE",
     "USER_PRIVATE",
     "BrowserFallbackNeeded",
-    "CrawlWait",
     "CreatorListingClient",
     "CreatorListingResult",
     "CreatorProfile",
     "HttpResponse",
     "HttpSession",
     "HttpSessionPool",
+    "HttpStatusError",
     "ListingFailure",
     "ListingTemplate",
     "PostListingClient",
@@ -87,7 +85,6 @@ __all__ = [
     "extract_signing_params",
     "generate_device_id",
     "gnarly",
-    "http_wait_for_status",
     "parse_profile",
     "proxy_connection_error",
     "query_param",
@@ -96,7 +93,6 @@ __all__ = [
     "read_listing_via_browser",
     "read_post_listing",
     "replace_param",
-    "retry_after_seconds",
     "select_creator_works",
     "sign_query",
     "signing_text",

@@ -15,35 +15,44 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from threading import Event, Thread
 from typing import Literal
-from urllib.parse import urljoin, urlsplit
 
 import httpx
-from curl_cffi import CurlECode, CurlOpt
-from curl_cffi.curl import CURL_WRITEFUNC_ERROR
-from curl_cffi.requests import AsyncSession, Headers
-from curl_cffi.requests.exceptions import RequestException
 from patchright.async_api import Error as BrowserError
 
 from video_crawler import tiktok
 from video_crawler.browser import Browsers, Session, page_data, session_of
-from video_crawler.crawl import retry_after_seconds
 from video_crawler.errors import Gone, Retry, Wait
 from video_crawler.identities import DownloadCredentials, Identity, IdentityPool
 from video_crawler.materials import SharedMaterials
 from video_crawler.preextract import Preextractor, upload_metrics
 from video_crawler.routes import proxy_reachable, proxy_url
-from video_crawler.scheduler import CRAWL, DOWNLOAD, ClaimedTask, Lease, Scheduler
+from video_crawler.scheduler import (
+    CRAWL,
+    DOWNLOAD,
+    STATIC_IDENTITY_WAIT,
+    ClaimedTask,
+    Lease,
+    Scheduler,
+    retry_after_seconds,
+)
 from video_crawler.settings import (
     MAX_VIDEO_HEIGHT,
     RANGE_MIN_BYTES,
     RANGE_PARTS,
     SLOW_BYTES,
     SLOW_WINDOW,
+)
+from video_crawler.tiktok_client.transport import (
+    HttpSession,
+    HttpStatusError,
+    MediaRejected,
+    cookie_header,
 )
 
 log = logging.getLogger(__name__)
@@ -172,6 +181,14 @@ class PreparedTar:
         _remove_file(self.path)
 
 
+class CacheState(Enum):
+    UNCHECKED = auto()
+
+
+type CachedMedia = tuple[tiktok.MediaLinks, DownloadCredentials]
+type CacheLookup = CachedMedia | Literal[CacheState.UNCHECKED] | None
+
+
 class Downloader:
     def __init__(
         self,
@@ -209,13 +226,20 @@ class Downloader:
     def download_speed(self) -> int:
         return self._rate.bytes_per_second(time.monotonic())
 
-    def has_cached_media(self, work_id: str | None = None) -> bool:
-        if work_id is None:
-            return self._media.has_usable(
-                lambda key: self._pool.download_credentials(key) is not None
-            )
-        cached = self._media.get(work_id)
-        return bool(cached and self._pool.download_credentials(cached.identity_id))
+    async def has_any_cached_media(self) -> bool:
+        return self._media.has_usable(
+            lambda key: self._pool.download_credentials(key) is not None
+        ) or await asyncio.to_thread(self._media.has_shared)
+
+    async def cached_media(self, work_id: str) -> CachedMedia | None:
+        if (
+            (cached := self._media.get(work_id)) is not None
+            and cached.identity_id
+            and (credentials := self._pool.download_credentials(cached.identity_id)) is not None
+        ):
+            return cached, credentials
+        shared = await asyncio.to_thread(self._media.get_shared, work_id)
+        return (shared, shared.credentials) if shared and shared.credentials else None
 
     async def material_capacity_available(self) -> bool:
         materials = self._materials
@@ -234,7 +258,9 @@ class Downloader:
             finally:
                 video.cleanup()
 
-    async def download(self, task: ClaimedTask) -> DownloadedVideo | None:
+    async def download(
+        self, task: ClaimedTask, *, cached: CacheLookup = CacheState.UNCHECKED
+    ) -> DownloadedVideo | None:
         """Download and release the proxy. A returned MP4 belongs to the caller."""
         if shutil.disk_usage(self._folder).free < self._min_free:
             raise Wait(60, "磁盘空间不足", DOWNLOAD)
@@ -246,7 +272,7 @@ class Downloader:
         video = None
         started = time.monotonic()
         try:
-            sha256 = await self._download(task, progress, path)
+            sha256 = await self._download(task, progress, path, cached=cached)
             finished = time.monotonic()
             download_ms = (finished - started) * 1000
             if self._preextractor is None:
@@ -265,21 +291,16 @@ class Downloader:
             if video is None:
                 _remove_file(path)
 
-    async def _download(self, task: ClaimedTask, progress: DownloadProgress, path: Path) -> str:
-        cached = self._media.get(progress.work_id)
-        credentials = (
-            self._pool.download_credentials(cached.identity_id)
-            if cached and cached.identity_id
-            else None
-        )
-        if credentials is None:
-            shared = await asyncio.to_thread(self._media.get_shared, progress.work_id)
-            if shared and shared.credentials:
-                cached, credentials = shared, shared.credentials
+    async def _download(
+        self, task: ClaimedTask, progress: DownloadProgress, path: Path, *, cached: CacheLookup
+    ) -> str:
+        if cached is CacheState.UNCHECKED:
+            cached = await self.cached_media(progress.work_id)
         sha256 = None
-        if cached and credentials:
+        if cached is not None:
+            links, credentials = cached
             sha256 = await self._fetch_media(
-                task, credentials, cached.identity_id, cached.urls, path, progress, cached=cached
+                task, credentials, links.identity_id, links.urls, path, progress, cached=links
             )
         if sha256 is None:
             progress.stage, progress.received_bytes, progress.total_bytes = "preparing", 0, None
@@ -416,21 +437,38 @@ class Downloader:
         return await self._scheduler.video_ready(task, size, sha256)
 
     async def _prepare(self, task: ClaimedTask) -> tuple[list[str], DownloadCredentials, str]:
-        identity = await self._pool.take_for_download()
-        with ExitStack() as borrow:
-            borrow.callback(self._pool.give_back, identity, "neutral")
-            session = identity.session
-            assert session is not None
-            async with self._route(CRAWL, task) as lease:
-                try:
-                    candidates = await self._address(lease, task, identity, session)
-                    credentials = self._pool.download_credentials(identity.id)
-                    if credentials is None:
-                        raise Wait(10, "取链时身份会话失效")
-                    return candidates, credentials, identity.id
-                finally:
-                    # 浏览器已关闭，可以先释放身份，再等待采集租约归还。
-                    borrow.close()
+        async with AsyncExitStack() as routes:
+            lease = None
+            if self._pool.static_crawl_allowed:
+                lease = await routes.enter_async_context(self._route(CRAWL, task))
+            if lease is not None and lease.static_proxy:
+                identity = self._pool.take_static(lease.line)
+            else:
+                identity = await self._pool.take_for_download()
+            outcome, refreshed, retry_after = "normal", None, None
+            try:
+                if lease is None:
+                    lease = await routes.enter_async_context(self._route(CRAWL, task))
+                session = identity.session
+                if identity.static_line is not None and not self._pool.download_credentials(
+                    identity.id
+                ):
+                    session = None
+                candidates, refreshed = await self._address(lease, task, identity, session)
+            except Stop as stop:
+                outcome, retry_after = stop.outcome, stop.retry_after
+                raise
+            finally:
+                if identity.static_line is not None:
+                    self._pool.give_back_static(identity, outcome, refreshed, retry_after)
+                else:
+                    if refreshed is not None:
+                        self._pool.refreshed(identity, refreshed)
+                    self._pool.give_back(identity, "neutral")
+            credentials = self._pool.download_credentials(identity.id)
+            if credentials is None:
+                raise Wait(10, "取链时身份会话失效")
+            return candidates, credentials, identity.id
 
     @asynccontextmanager
     async def _route(self, use: str, task: ClaimedTask) -> AsyncIterator[Lease]:
@@ -445,6 +483,10 @@ class Downloader:
             if outcome in WAITING:
                 raise Wait(retry_after or 60, detail, use) from None
             raise Retry(detail, lease.line) from None
+        except Wait as wait:
+            if wait.code == STATIC_IDENTITY_WAIT:
+                outcome = "unused"
+            raise
         finally:
             await self._scheduler.release(lease, outcome, detail, retry_after)
 
@@ -484,35 +526,28 @@ class Downloader:
                     )
 
     async def _address(
-        self, lease: Lease, task: ClaimedTask, identity: Identity, session: Session
-    ) -> list[str]:
+        self, lease: Lease, task: ClaimedTask, identity: Identity, session: Session | None
+    ) -> tuple[list[str], Session | None]:
         """带身份 Cookie 走采集线路取地址，页面资料不足时用同线路打开 Chrome。"""
         work = task.body["work"]
         url = work["url"]
-        if lease.dynamic and tiktok.is_media_url(url):
-            raise Stop("动态代理不读取媒体地址", "normal")
+        route_name = "动态代理" if lease.dynamic else "采集线路"
         try:
-            proxy = await proxy_url(lease.route)
-            if lease.dynamic:
-                text = await _dynamic_work_page(url, session, proxy)
-            else:
-                async with AsyncSession(
-                    impersonate="chrome", proxy=proxy, trust_env=False, timeout=30
-                ) as http:
-                    response = await http.get(
-                        url,
-                        headers={"User-Agent": session.user_agent},
-                        cookies=session.cookies,
-                        allow_redirects=True,
-                    )
-                _check_address_status(response.status_code, response.headers.get("Retry-After"))
-                text = response.text if response.status_code == 200 else None
+            if session is None and tiktok.is_media_url(url):
+                raise Stop(f"{route_name}不读取媒体地址", "normal")
+            text = None
+            if session is not None:
+                text = await _work_page(
+                    url, session, await proxy_url(lease.route), route_name, line=lease.line
+                )
             if text is not None:
                 with suppress(ValueError):
                     return _page_media(
                         tiktok.scope_in_html(text), work["work_id"], self._max_video_height
-                    )
+                    ), None
             async with self._browsers.open(self._pool.profile(identity), lease.route) as page:
+                if not lease.dynamic:
+                    await self._browsers._guard_media_responses(page, dynamic=True)
                 navigation = await page.goto(url, wait_until="domcontentloaded")
                 if navigation is not None:
                     status = navigation.status
@@ -532,8 +567,7 @@ class Downloader:
                         code = error.code if isinstance(error, tiktok.NoPlaybackAddress) else None
                         raise Gone(reason, code=code) from None
                     raise
-                self._pool.refreshed(identity, await session_of(page))
-                return candidates
+                return candidates, await session_of(page)
         except tiktok.VideoUnavailable as error:
             raise Gone(str(error), code=error.code) from error
         except ValueError as error:
@@ -606,70 +640,34 @@ class Downloader:
         raise Stop(reason or "没有可用的媒体地址", outcome, stale=skipped == len(candidates))
 
 
-async def _dynamic_work_page(url: str, session: Session, proxy: str | None) -> str | None:
-    response_headers: dict[str, str] = {}
-    status = 0
-    media = rejected = False
-
-    def inspect_header(line: bytes) -> int:
-        nonlocal status, media, rejected
-        if line.startswith(b"HTTP/"):
-            status = int(line.split()[1])
-            response_headers.clear()
-        elif b":" in line:
-            name, value = line.decode("latin-1").split(":", 1)
-            response_headers[name.lower()] = value.strip()
-        elif line == b"\r\n" and status >= 200:
-            kind = response_headers.get("content-type", "").partition(";")[0].strip().lower()
-            media = kind.startswith(("video/", "audio/")) or kind == "application/octet-stream"
-            rejected = media or status != 200
-            # curl_cffi 的流式 GET 要等首块正文，这里在响应头结束时就中断。
-            if rejected:
-                return CURL_WRITEFUNC_ERROR
-        return len(line)
-
-    initial_host = urlsplit(url).hostname
-    async with AsyncSession(
-        impersonate="chrome",
-        proxy=proxy,
-        trust_env=False,
-        timeout=30,
-        curl_options={CurlOpt.HEADERFUNCTION: inspect_header, CurlOpt.SUPPRESS_CONNECT_HEADERS: 1},
-    ) as http:
-        for hop in range(4):
-            rejected = False
-            try:
-                response = await http.get(
-                    url,
-                    headers={"User-Agent": session.user_agent},
-                    cookies=session.cookies if urlsplit(url).hostname == initial_host else None,
-                    stream=True,
-                    allow_redirects=False,
-                )
-            except RequestException as error:
-                if not rejected or error.code != CurlECode.WRITE_ERROR:
-                    raise
-            else:
-                response.headers = Headers(response_headers)
-                try:
-                    return await response.atext()
-                finally:
-                    if response.quit_now is not None:
-                        response.quit_now.set()
-                    await response.aclose()
-            if media:
-                raise Stop("动态代理不读取媒体响应", "normal")
-            _check_address_status(status, response_headers.get("retry-after"))
-            if not 300 <= status < 400:
-                return None
-            if hop == 3 or not (location := response_headers.get("location")):
-                break
-            url = urljoin(url, location)
-            if tiktok.is_media_url(url):
-                raise Stop("动态代理不读取媒体地址", "normal")
-            if urlsplit(url).scheme not in {"http", "https"}:
-                break
-    raise Stop("动态代理上的作品页返回重定向", "normal")
+async def _work_page(
+    url: str, session: Session, proxy: str | None, route_name: str, *, line: str
+) -> str | None:
+    try:
+        async with HttpSession(proxy) as http:
+            response = await http.get(
+                url,
+                headers={
+                    "User-Agent": session.user_agent, "Cookie": cookie_header(session.cookies)
+                },
+                timeout=30,
+                line=line,
+                step=route_name,
+                body_status=200,
+            )
+    except HttpStatusError as error:
+        _check_address_status(error.status, error.retry_after)
+        raise
+    except MediaRejected as error:
+        raise Stop(error.reason, "normal") from error
+    except Retry as error:
+        if isinstance(error.__cause__, OSError):
+            raise error.__cause__ from None  # The route checks proxy connectivity on I/O failure.
+        raise
+    _check_address_status(response.status, response.headers.get("retry-after"))
+    if 300 <= response.status < 400:
+        raise Stop(f"{route_name}上的作品页返回重定向", "normal")
+    return response.text if response.status == 200 else None
 
 
 def _page_media(data: dict | None, work_id: str, max_video_height: int) -> list[str]:

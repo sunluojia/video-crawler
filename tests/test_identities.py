@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -16,11 +16,11 @@ from pydantic import SecretStr
 
 from video_crawler import crawl, identities
 from video_crawler.api import control_api
-from video_crawler.browser import Browsers, Session
+from video_crawler.browser import Browsers, Session, _HotContext
 from video_crawler.errors import Retry, Wait
 from video_crawler.identities import Identity, IdentityPool
 from video_crawler.runner import CRAWL_CREATOR, Runner
-from video_crawler.scheduler import ClaimedTask, Lease, Scheduler
+from video_crawler.scheduler import CRAWL, STATIC_BACKOFF, ClaimedTask, Lease, Scheduler
 from video_crawler.settings import Settings
 from video_crawler.store import IdentityStore
 
@@ -588,10 +588,10 @@ async def test_runner_can_offer_the_only_probe_and_crawler_returns_it_after_an_e
         {CRAWL_CREATOR: 2},
         available_identities=lambda: len(pool.available()),
         available_crawl_identities=lambda: len(pool.available_for_crawl()),
-        settings=pressure_settings,
+        settings=pressure_settings.model_copy(update={"crawl_require_dynamic_proxy": True}),
         publish=AsyncMock(),
     )
-    assert runner._ready_capacity(len(pool.available()))[CRAWL_CREATOR] == 1
+    assert (await runner._ready_capacity(len(pool.available())))[CRAWL_CREATOR] == 1
 
     monkeypatch.setattr(
         crawl.tiktok_client.ProfileClient, "fetch", AsyncMock(side_effect=Retry("列表读取中止"))
@@ -606,7 +606,7 @@ async def test_runner_can_offer_the_only_probe_and_crawler_returns_it_after_an_e
     assert probe.session is warm_session and not probe.busy
     assert probe.listing_fails == identities.COUNTED_FAILS
     assert probe.listing_refresh_at == now[0] + pool._listing_hold
-    assert runner._ready_capacity(len(pool.available()))[CRAWL_CREATOR] == 0
+    assert (await runner._ready_capacity(len(pool.available())))[CRAWL_CREATOR] == 0
 
 
 @pytest.mark.parametrize(
@@ -814,3 +814,243 @@ async def test_profile_protection_keeps_retired_directories_across_restore(
     await pool.restore()
     assert identity.id not in pool.identities
     assert pool.profile(identity).is_dir()
+
+
+async def test_static_profiles_bind_by_line_across_restart_without_entering_pooled_paths(
+    pool: IdentityPool, store: Mock
+) -> None:
+    pooled = add(pool, "123456abcdef")
+    us, de = pool.take_static("static:us"), pool.take_static("static:de")
+    assert pool.profile(us) != pool.profile(de)
+    assert pool.profile(us).parent != pool.profile(pooled).parent
+    with pytest.raises(Wait, match="正在使用"):
+        pool.take_static("static:us")
+    pool.give_back_static(us, "normal", pooled.session, None)
+    pool.give_back_static(de, "unused", None, None)
+    assert pool.take(for_listing=True, preferred_id=us.id) is pooled
+    assert pool.download_credentials(us.id) is not None
+    us.static_ready_at = 0
+    assert pool.take_static("static:us") is us
+    pool.give_back_static(us, "suspect", None, None)
+    pool.profile(us).mkdir(parents=True)
+    await pool.persist()
+    store.records.return_value = [pooled.record(), *store.save.call_args.args[0]]
+    settings = Settings(service_token=SecretStr(TOKEN), profile_root=pool._root)
+    restored = IdentityPool(settings, store, pool._scheduler, pool._browsers)
+    await restored.restore()
+    assert restored.take_static("static:de").id == de.id
+    with pytest.raises(Wait, match="冷却"):
+        restored.take_static("static:us")
+    assert restored.identities[us.id].static_risk == "suspect"
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["timestamped", "legacy"])
+async def test_restore_preserves_newer_redis_failures_and_cooldown(
+    pool: IdentityPool, store: Mock, legacy: bool,
+) -> None:
+    identity = pool.take_static("US")
+    local = identity.record()
+    if legacy:
+        local.pop("static_updated_at")
+        pool._save_static_binding("US", local)
+    newer = local | {
+        "fails": 2, "listing_fails": 3, "cooldown_until": time.time() + 300,
+        "last_used_at": time.time() + 1,
+    }
+    if not legacy:
+        newer["static_updated_at"] = time.time() + 1
+    store.records.return_value = [newer]
+    restored = IdentityPool(
+        Settings(service_token=SecretStr(TOKEN), profile_root=pool._root),
+        store, pool._scheduler, pool._browsers,
+    )
+
+    await restored.restore()
+    await restored.persist()
+
+    active = restored.identities[identity.id]
+    assert (active.fails, active.listing_fails) == (2, 3)
+    assert active.cooldown_until == newer["cooldown_until"]
+    assert active.listing_refresh_at is not None
+    store.save.assert_not_called()
+
+
+async def test_static_download_feedback_is_committed_before_exposing_cooldown(
+    pool: IdentityPool, store: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = pool.take_static("US")
+    session = Session({"tt_chain_token": "token"}, "ua", "1")
+    pool.give_back_static(identity, "normal", session, None)
+    await pool.persist()
+    [old] = list(store.save.call_args.args[0])
+    store.records.return_value = [old]
+    save = pool._save_static_binding
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_save_static_binding", Mock(side_effect=OSError("disk write failed")))
+        with pytest.raises(OSError, match="disk write failed"):
+            pool.record_download(identity.id, blocked=True, token="token")
+    assert not pool._dirty
+    assert identity.fails == 0 and identity.cooldown_until == 0 and identity.session is not None
+
+    spy = Mock(wraps=save)
+    monkeypatch.setattr(pool, "_save_static_binding", spy)
+    pool.record_download(identity.id, blocked=True, token="token")
+    spy.assert_called_once()
+    assert identity.fails == 1 and identity.session is None
+    restored = IdentityPool(
+        Settings(service_token=SecretStr(TOKEN), profile_root=pool._root),
+        store, pool._scheduler, pool._browsers,
+    )
+    await restored.restore()
+    assert restored.identities[identity.id].cooldown_until == identity.cooldown_until
+    assert restored.identities[identity.id].fails == 1
+
+
+@pytest.mark.parametrize("scheduler_backoff", [False, True], ids=["static-only", "backoff"])
+async def test_static_warm_loop_backs_off_across_all_slots_and_wakes(
+    pool: IdentityPool, monkeypatch: pytest.MonkeyPatch, scheduler_backoff: bool
+) -> None:
+    static = Lease("warm", "line", {"kind": "proxy", "dynamic": False})
+    response_seen = asyncio.Event()
+
+    async def grant(*_args, **_kwargs):
+        await asyncio.sleep(0)
+        response_seen.set()
+        if scheduler_backoff:
+            raise Wait(600, "静态线路退避", CRAWL, code=STATIC_BACKOFF)
+        return static
+
+    lease, release = AsyncMock(side_effect=grant), AsyncMock()
+    monkeypatch.setattr(pool._scheduler, "lease", lease)
+    monkeypatch.setattr(pool._scheduler, "release", release)
+    monkeypatch.setattr(pool._browsers, "open", Mock())
+    pool.configure(14, 14)
+    job = asyncio.create_task(pool.run())
+    try:
+        async with asyncio.timeout(1):
+            await response_seen.wait()
+            while len(pool._warming) > 1:
+                await asyncio.sleep(0)
+            before = time.monotonic()
+            for _ in range(5):
+                pool.configure(pool.target + 1, pool.warm_slots)
+                await asyncio.sleep(0)
+        lease.assert_awaited_once()
+        if scheduler_backoff:
+            assert pool._static_warm_until - before > 590
+            release.assert_not_awaited()
+        else:
+            assert pool._static_warm_until - before > identities.STATIC_WARM_RECHECK - 1
+            release.assert_awaited_once_with(static, "unused")
+        assert pool.summary()["ready"] == 0
+    finally:
+        job.cancel()
+        with suppress(asyncio.CancelledError):
+            await job
+
+
+async def test_local_port_stays_in_the_pooled_warm_path(pool, monkeypatch):
+    local = Lease("warm", "line", {"kind": "local_port", "dynamic": False})
+    release = AsyncMock()
+    monkeypatch.setattr(pool._scheduler, "lease", AsyncMock(return_value=local))
+    monkeypatch.setattr(pool._scheduler, "release", release)
+
+    assert await pool._warm_lease(bootstrap=False) is local
+    assert pool._static_warm_until == 0
+    release.assert_not_awaited()
+
+
+@pytest.mark.parametrize("risk", ["suspect", "rate_limited"])
+async def test_static_binding_survives_unflushed_redis_and_cleans_retired_profile(
+    tmp_path: Path, store: Mock, risk: str,
+) -> None:
+    settings = Settings(
+        service_token=SecretStr(TOKEN), profile_root=tmp_path, keep_profile_dirs=True
+    )
+    scheduler, browsers = Scheduler(settings), Browsers("chrome")
+    pool = IdentityPool(settings, store, scheduler, browsers)
+    line = "proxy:a/b"  # 线路标识不直接用作目录名。
+    first = pool.take_static(line)
+    first_profile = pool.profile(first)
+    first_profile.mkdir()
+    (first_profile / "Default").touch()
+    store.records.return_value = []
+    store.save.assert_not_called()
+
+    restarted = IdentityPool(settings, store, scheduler, browsers)
+    await restarted.restore()
+    current = restarted.take_static(line)
+    assert current.id == first.id and restarted.profile(current).joinpath("Default").is_file()
+    restarted.give_back_static(current, risk, None, None)
+
+    # Redis 仍留着旧的活跃身份，即使风控状态只写到了磁盘也必须恢复。
+    store.records.return_value = [first.record()]
+    after_risk = IdentityPool(settings, store, scheduler, browsers)
+    await after_risk.restore()
+    with pytest.raises(Wait, match="冷却"):
+        after_risk.take_static(line)
+    after_risk.identities[first.id].cooldown_until = 0
+    after_risk.identities[first.id].static_ready_at = 0
+    replacement = after_risk.take_static(line)
+    assert replacement.id != first.id
+    replacement_profile = after_risk.profile(replacement)
+    replacement_profile.mkdir()
+    assert first_profile.is_dir()  # 模拟在后台清理和 Redis 写入前中断。
+    store.save.assert_not_called()
+
+    restored = IdentityPool(settings, store, scheduler, browsers)
+    await restored.restore()
+    assert restored.take_static(line).id == replacement.id
+    assert replacement_profile.is_dir() and not first_profile.exists()
+    assert list(restored.identities) == [replacement.id]
+    await scheduler._http.aclose()
+
+
+async def test_static_retirement_waits_for_browser_teardown_before_removing_profile(
+    pool: IdentityPool,
+) -> None:
+    line = "proxy:old"
+    old = pool.take_static(line)
+    old_profile = pool.profile(old).resolve()
+    old_profile.mkdir()
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    async def close_browser():
+        closing.set()
+        await finish.wait()
+
+    stack = AsyncExitStack()
+    stack.push_async_callback(close_browser)
+    pool._browsers._hot[old_profile] = _HotContext(
+        Mock(), Mock(), stack, (line, b""), {}, idle_timer=Mock()
+    )
+    pool.give_back_static(old, "suspect", None, None)
+    old.static_ready_at = old.cooldown_until = 0
+    replacement = pool.take_static(line)
+    cleanup = asyncio.create_task(pool.persist())
+    try:
+        await asyncio.wait_for(closing.wait(), 1)
+        assert old_profile.is_dir()
+        assert not cleanup.done()
+    finally:
+        finish.set()
+        await cleanup
+
+    assert not old_profile.exists()
+    assert list(pool.identities) == [replacement.id]
+
+
+def test_static_pacing_jitters_only_the_identity_on_the_released_line(pool, monkeypatch):
+    monkeypatch.setattr("video_crawler.identities.time.time", lambda: 100)
+    sample = Mock(side_effect=[2.5, 3.5])
+    monkeypatch.setattr("video_crawler.identities.random.uniform", sample)
+    first = pool.take_static("first")
+    second = pool.take_static("second")
+    pool.give_back_static(first, "normal", None, None)
+    pool.give_back_static(second, "transient", None, None)
+    for line, delay in [("first", 2.5), ("second", 3.5)]:
+        with pytest.raises(Wait) as caught:
+            pool.take_static(line)
+        assert caught.value.seconds == delay
+    assert sample.call_args_list == [((2, 4), {}), ((2, 4), {})]
+    assert pool.take_static("third").static_line == "third"

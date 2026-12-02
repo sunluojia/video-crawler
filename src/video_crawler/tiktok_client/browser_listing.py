@@ -18,8 +18,9 @@ from video_crawler.tiktok_client.post_listing import (
 )
 from video_crawler.tiktok_client.signing import extract_signing_params, raw_query
 from video_crawler.tiktok_client.transport import (
+    HttpStatusError,
     ListingFailure,
-    http_wait_for_status,
+    http_status_error,
     proxy_connection_error,
 )
 
@@ -29,12 +30,10 @@ _SCROLL = 2400
 
 
 def _check_navigation(response: Response | None) -> None:
-    if response is not None:
-        wait = http_wait_for_status(
-            response.status, response.headers.get("retry-after"), "达人主页"
-        )
-        if wait is not None:
-            raise wait
+    if response is not None and (
+        error := http_status_error(response.status, response.headers.get("retry-after"), "达人主页")
+    ):
+        raise error
 
 
 async def capture_listing_template(
@@ -79,11 +78,10 @@ async def _response_body(
 ) -> bytes:
     content = None
     try:
-        wait = http_wait_for_status(
+        if error := http_status_error(
             response.status, response.headers.get("retry-after"), "作品列表"
-        )
-        if wait is not None:
-            raise wait
+        ):
+            raise error
         if response.status != 200:
             raise ListingFailure(f"作品列表 HTTP {response.status}", line)
         try:
@@ -170,9 +168,15 @@ async def read_listing_via_browser(
     on_page: Callable[[int, int], None] | None = None,
 ) -> tuple[str | None, list[dict], Session]:
     replies: asyncio.Queue[Response | ListingFailure] = asyncio.Queue()
+    rate_limit: HttpStatusError | None = None
 
     def enqueue_response(response: Response) -> None:
+        nonlocal rate_limit
         if tiktok.ITEM_LIST in response.url:
+            if response.status == 429 and rate_limit is None:
+                rate_limit = HttpStatusError(
+                    429, response.headers.get("retry-after"), "作品列表限流（429）"
+                )
             replies.put_nowait(response)
 
     def enqueue_failure(request: Request) -> None:
@@ -200,17 +204,30 @@ async def read_listing_via_browser(
                     on_response=on_response,
                     on_page=on_page,
                 )
-        except TimeoutError:
-            raise ListingFailure(f"{budget:g} 秒内没能确定前 {listing.limit} 条", line) from None
-    except ListingFailure:
-        login_required = False
-        with suppress(BrowserError):
-            login_required = tiktok.needs_login(await page.evaluate("document.body.innerText"))
-        if not login_required:
-            raise
-        conclusion, works = "login_required", []
+        except (ListingFailure, TimeoutError) as error:
+            if rate_limit is not None:
+                raise rate_limit from error
+            login_required = False
+            with suppress(BrowserError):
+                login_required = tiktok.needs_login(await page.evaluate("document.body.innerText"))
+            if not login_required:
+                if isinstance(error, TimeoutError):
+                    raise ListingFailure(
+                        f"{budget:g} 秒内没能确定前 {listing.limit} 条", line
+                    ) from None
+                raise
+            conclusion, works = "login_required", []
+        if rate_limit is not None:
+            raise rate_limit
+        session = await session_of(page)
+    except (ListingFailure, HttpStatusError, BrowserError) as error:
+        if rate_limit is not None and rate_limit is not error:
+            raise rate_limit from error
+        raise
     finally:
         page.remove_listener("response", enqueue_response)
         page.remove_listener("requestfailed", enqueue_failure)
 
-    return conclusion, works, await session_of(page)
+    if rate_limit is not None:
+        raise rate_limit
+    return conclusion, works, session

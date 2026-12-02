@@ -189,13 +189,12 @@ async def _serve(settings: Settings, redis: Redis, close_resources: Callable[[],
         scheduler,
         {
             CRAWL_CREATOR: crawler,
-            DOWNLOAD_VIDEO: downloader,
         },
         {CRAWL_CREATOR: 0, DOWNLOAD_VIDEO: 0},  # 第一次心跳拿到并发数之前不开始
         available_identities=lambda: len(pool.available()),
         available_crawl_identities=lambda: len(pool.available_for_crawl()),
         settings=settings,
-        cached_download=downloader.has_cached_media,
+        pause_static_warm=pool.pause_static_warm,
         downloader=downloader,
         publish=partial(publish_event, broker),
     )
@@ -229,8 +228,10 @@ async def _serve(settings: Settings, redis: Redis, close_resources: Callable[[],
             log.warning("退出时身份元数据写入 Redis 失败：%s", error)
         finally:
             try:
-                await crawler.close()
-                await browsers.stop()
+                try:
+                    await crawler.close()
+                finally:
+                    await browsers.stop()
             finally:
                 try:
                     with contextlib.suppress(httpx.HTTPError):

@@ -11,6 +11,7 @@ from urllib.parse import quote
 from video_crawler import tiktok
 from video_crawler.tiktok_client import signing
 from video_crawler.tiktok_client.creator_listing import generate_device_id
+from video_crawler.tiktok_client.profile import response_block
 from video_crawler.tiktok_client.signing import SigningParams
 from video_crawler.tiktok_client.transport import (
     BrowserFallbackNeeded,
@@ -18,7 +19,6 @@ from video_crawler.tiktok_client.transport import (
     ListingFailure,
     async_get,
     cookie_header,
-    http_wait_for_status,
 )
 
 POST_ITEM_LIST = "https://www.tiktok.com/api/post/item_list/"
@@ -84,6 +84,7 @@ class PostListingClient:
         count: int = DEFAULT_COUNT,
         line: str | None = None,
         on_response: Callable[[int, int], None] | None = None,
+        on_bytes: Callable[[int, int], None] | None = None,
     ) -> dict:
         headers = {
             "user-agent": self.template.user_agent,
@@ -91,7 +92,6 @@ class PostListingClient:
             "referer": self.referer,
             "accept": "application/json, text/plain, */*",
         }
-        extra: dict[str, object] = {"session": self.session} if self.session is not None else {}
         has_device_id = bool(signing.query_param(self.template.raw_query, "device_id"))
         device_id = None
         empty_delays = iter(self.empty_delays)
@@ -105,15 +105,15 @@ class PostListingClient:
                 timeout=self.timeout,
                 line=line,
                 step="作品列表",
-                **extra,
+                session=self.session,
+                on_bytes=on_bytes,
             )
             if on_response is not None:
                 on_response(response.status, len(response.body))
-            wait = http_wait_for_status(
-                response.status, response.headers.get("retry-after"), "作品列表"
-            )
-            if wait is not None:
-                raise wait
+            if error := response_block(
+                response.status, response.headers, "作品列表", response.body
+            ):
+                raise error
             if response.is_empty_ok:
                 if not has_device_id and device_id is None:
                     device_id = generate_device_id()
@@ -159,6 +159,7 @@ async def _fetch_valid_page(
     budget_error: str,
     line: str | None,
     on_response: Callable[[int, int], None] | None,
+    on_bytes: Callable[[int, int], None] | None,
 ) -> tuple[tiktok.Listing, list[tuple[str, list[str]]], list[dict] | None, str | None]:
     media: list[tuple[str, list[str]]] = []
 
@@ -172,10 +173,15 @@ async def _fetch_valid_page(
         try:
             async with asyncio.timeout(remaining):
                 payload = await client.fetch_page(
-                    cursor, sec_uid=sec_uid, count=count, line=line, on_response=on_response
+                    cursor,
+                    sec_uid=sec_uid,
+                    count=count,
+                    line=line,
+                    on_response=on_response,
+                    on_bytes=on_bytes,
                 )
-        except TimeoutError:
-            raise ListingFailure(budget_error, line) from None
+        except TimeoutError as error:
+            raise ListingFailure(budget_error, line) from error
 
         # Clone state so a malformed attempt cannot partially mutate the caller's listing.
         media.clear()
@@ -219,6 +225,7 @@ async def read_post_listing(
     line: str | None = None,
     on_page: Callable[[int, int], None] | None = None,
     on_response: Callable[[int, int], None] | None = None,
+    on_bytes: Callable[[int, int], None] | None = None,
 ) -> tuple[int, list[dict]]:
     deadline = time.monotonic() + budget
     budget_error = f"{budget:g} 秒内没能确定前 {listing.limit} 条"
@@ -237,6 +244,7 @@ async def read_post_listing(
             budget_error=budget_error,
             line=line,
             on_response=on_response,
+            on_bytes=on_bytes,
         )
         listing.items.update(candidate.items)
         listing.cursors.update(candidate.cursors)

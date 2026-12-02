@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from video_crawler.tiktok_client import CrawlWait, CreatorListingClient, ListingFailure
+from video_crawler.tiktok_client import CreatorListingClient, HttpStatusError, ListingFailure
 from video_crawler.tiktok_client import creator_listing as creator
 from video_crawler.tiktok_client.transport import HttpResponse
 
@@ -83,7 +83,7 @@ async def test_creator_retries_500_and_empty_responses_with_the_same_url(monkeyp
     observed = Mock()
     client = CreatorListingClient("test-UA", {"a": "1", "b": "2"}, empty_delays=(0.0, 0.0))
 
-    assert await client.fetch_items("alice", "uid", on_response=observed) == [{"id": "1"}]
+    assert await client.fetch_page("alice", "uid", on_response=observed) == ([{"id": "1"}], None)
     assert observed.call_args_list == [call(500, 0), call(200, 0), call(200, len(body))]
     assert len({attempt.args[0] for attempt in get.await_args_list}) == 1
     assert get.await_args.kwargs["headers"] == {
@@ -111,7 +111,7 @@ async def test_creator_classifies_failure(monkeypatch, status, body, result, att
     monkeypatch.setattr(creator, "async_get", get)
     client = CreatorListingClient("test-UA", {}, empty_delays=(0.0, 0.0))
     with pytest.raises(ListingFailure) as error:
-        await client.fetch_items("alice", "uid", line="line-a")
+        await client.fetch_page("alice", "uid", line="line-a")
     assert (error.value.result, error.value.line) == (result, "line-a")
     assert get.await_count == attempts
     assert "cookie" not in get.await_args.kwargs["headers"]
@@ -123,8 +123,8 @@ async def test_creator_accepts_missing_item_list_and_honors_retry_after(monkeypa
     )
     monkeypatch.setattr(creator, "async_get", get)
     client = CreatorListingClient("test-UA", {}, empty_delays=(0.0, 0.0))
-    assert await client.fetch_items("alice", "uid") == []
-    with pytest.raises(CrawlWait) as error:
-        await client.fetch_items("alice", "uid")
-    assert (error.value.seconds, error.value.outcome) == (12, "throttled")
+    assert await client.fetch_page("alice", "uid") == ([], None)
+    with pytest.raises(HttpStatusError) as error:
+        await client.fetch_page("alice", "uid")
+    assert (error.value.status, error.value.retry_after) == (429, "12")
     assert get.await_count == 2

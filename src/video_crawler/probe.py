@@ -129,7 +129,7 @@ async def run_probe_round(
             client = CreatorListingClient(
                 user_agent, cookies=cookies or {}, proxy=proxy, **session_kw
             )
-            items = await client.fetch_items(handle, creator.sec_uid)
+            items, _ = await client.fetch_page(handle, creator.sec_uid)
             result = replace(result, creator_items=len(items))
         if listing in ("api", "both"):
             if template is None:
@@ -145,7 +145,7 @@ async def run_probe_round(
             if not isinstance(api_items, list):
                 raise Retry("签名作品列表缺少有效的 itemList")
             result = replace(result, api_items=len(api_items))
-    except (Retry, Wait) as error:
+    except (Retry, Wait, tiktok_client.HttpStatusError) as error:
         result = replace(result, error=str(error))
     return replace(result, elapsed_seconds=monotonic() - started)
 
@@ -235,7 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chrome_channel=args.chrome_channel,
             )
         )
-    except (BrowserError, Retry, Wait, OSError, ValueError) as error:
+    except (BrowserError, Retry, Wait, OSError, ValueError, tiktok_client.HttpStatusError) as error:
         failure = {"ok": False, "error": str(error)}
         print(json.dumps(failure, ensure_ascii=False) if args.json else f"Probe failed: {error}")
         return 1

@@ -1,31 +1,35 @@
 """身份池，见爬取方案第 3 节。
 
-一个身份就是一个真 Chrome 的资料目录，用它预热出 Cookie 和 tt_chain_token。身份不绑线路，
-每次用都向调度中心要一条采集线路。Cookie 和 token 只放内存，重启后按已有目录重新预热。
-按设备的预热并发先补足可用身份，再提前刷新快过期的。
+一个身份就是一个真 Chrome 的资料目录。静态采集身份按线路独立保存，由采集任务打开。
+其余身份共用原有预热池。Cookie 和 token 只放内存，重启后从已有资料目录恢复。
 """
 
 import asyncio
 import json
 import logging
+import os
+import random
 import re
 import shutil
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Collection
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from uuid import uuid4
 
 from patchright.async_api import Error as BrowserError
+from patchright.async_api import Page, Response
 from redis.exceptions import RedisError
 
 from video_crawler import tiktok
 from video_crawler.browser import Browsers, Session, session_of
 from video_crawler.errors import WARM_EMPTY_WAIT, Retry, Wait, crawl_identity_hold
-from video_crawler.scheduler import CRAWL, Scheduler
+from video_crawler.scheduler import CRAWL, STATIC_BACKOFF, STATIC_IDENTITY_WAIT, Lease, Scheduler
 from video_crawler.settings import Settings
 from video_crawler.store import RETIRED_SHOWN, RETIRED_SINCE, IdentityStore
 
@@ -36,6 +40,8 @@ TOKEN_TTL = 30 * 60
 REFRESH_AFTER = 25 * 60
 CHECK_EVERY = 12
 WARM_TIMEOUT = 45_000
+STATIC_WARM_TIMEOUT = 10
+STATIC_WARM_RECHECK = 60
 WARM_RETRY_AFTER = 60
 WARM_LOCAL_WAIT = "warm_local_wait"
 """同一资料预热失败后稍后再试，让其他资料先用预热名额。"""
@@ -52,7 +58,16 @@ RECENT = 3600
 """账号池页面的比率按最近一小时算。"""
 IDENTITY_ID = re.compile(r"[0-9a-f]{12}")
 type DownloadCredentials = tuple[str, str]  # User-Agent, tt_chain_token
-type IdentityRecord = dict[str, str | int | float | None]
+type IdentityRecord = dict[str, str | int | float | bool | None]
+
+
+async def _warm_home(page: Page, timeout: int = WARM_TIMEOUT) -> Response | None:
+    return await page.goto(tiktok.HOME, wait_until="domcontentloaded", timeout=timeout)
+
+
+async def has_ttwid(page: Page) -> bool:
+    cookies = await page.context.cookies(tiktok.HOME)
+    return any(cookie["name"] == "ttwid" and cookie["value"] for cookie in cookies)
 
 
 @dataclass
@@ -76,6 +91,11 @@ class Identity:
     listing_probe: bool = False
     """本次借用用于列表复验。"""
     warm_retry_count: int = 0
+    static_line: str | None = None
+    static_risk: str | None = None
+    static_ready_at: float = 0
+    static_updated_at: float = 0
+    warmed: bool = False
 
     @property
     def listing_healthy(self) -> bool:
@@ -96,6 +116,17 @@ class Identity:
             "browser": self.browser,
             "retired_at": self.retired_at,
             "retire_reason": self.retire_reason,
+            **(
+                {
+                    "static_line": self.static_line,
+                    "static_risk": self.static_risk,
+                    "static_ready_at": self.static_ready_at,
+                    "static_updated_at": self.static_updated_at,
+                    "warmed": self.warmed,
+                }
+                if self.static_line is not None
+                else {}
+            ),
         }
 
     def fresh(self, now: float, seconds: float = TOKEN_TTL) -> bool:
@@ -110,6 +141,9 @@ class IdentityPool:
         self._store, self._scheduler, self._browsers = store, scheduler, browsers
         self._keep_profile_dirs = settings.preserve_profiles
         self._crawl_policy = settings.crawl_policy_enabled
+        self.static_crawl_allowed = not settings.crawl_require_dynamic_proxy
+        self._static_warm_until = 0.0
+        self._warm_lease_lock = asyncio.Lock()
         self._listing_hold = (
             settings.crawl_empty_session_hold_seconds if self._crawl_policy else COOLDOWN
         )
@@ -136,33 +170,129 @@ class IdentityPool:
         """可用身份从什么时候开始少于目标，每次心跳取快照时更新。"""
         self._dirty: dict[str, IdentityRecord] = {}
         self._retired: deque[Identity] = deque(maxlen=RETIRED_SHOWN)
+        self._retired_static_dirs: set[Path] = set()
 
     async def restore(self) -> None:
         """加载本机元数据并重新预热已有的 Chrome 资料目录。"""
-        records = await asyncio.to_thread(self._store.records)
+        records = {record["id"]: record for record in await asyncio.to_thread(self._store.records)}
+        bindings = self._restore_static_bindings(records)
+        known = self._restore_records(records, bindings)
+        self._restore_pooled_profiles(known)
+        self._collect_retired_static_profiles()
+        await self._clean_retired_static_profiles()
+
+    @staticmethod
+    def _static_record_updated_at(record: dict) -> float:
+        # Legacy bindings predate the timestamp for same-generation updates.
+        return max(record.get("static_updated_at", 0), record.get("last_used_at", 0))
+
+    def _restore_static_bindings(self, records: dict[str, dict]) -> dict[str, str]:
+        bindings = {}
+        for path in (self._root / "static" / ".bindings").glob("*.json"):
+            local = json.loads(path.read_text(encoding="utf-8"))
+            line, identity_id = local["static_line"], local["id"]
+            if not IDENTITY_ID.fullmatch(identity_id):
+                continue
+            bindings[line] = identity_id
+            remote = records.get(identity_id, {})
+            if self._static_record_updated_at(remote) >= self._static_record_updated_at(local):
+                merged = {**local, **remote, "static_line": line}
+            else:
+                merged = {**remote, **local}
+            merged["warmed"] = bool(local.get("warmed") or remote.get("warmed"))
+            retired = local if local.get("retired_at") is not None else remote
+            if retired.get("retired_at") is not None:
+                merged.update(
+                    retired_at=retired["retired_at"], retire_reason=retired.get("retire_reason")
+                )
+            records[identity_id] = merged
+            if merged != remote:
+                self._dirty[identity_id] = merged
+        return bindings
+
+    def _restore_records(self, records: dict[str, dict], bindings: dict[str, str]) -> set[str]:
         listing_refresh_at = time.monotonic() + self._listing_hold
         known = set()
-        for record in records:
-            if not IDENTITY_ID.fullmatch(record["id"]):
+        for identity_id, record in records.items():
+            if not IDENTITY_ID.fullmatch(identity_id):
                 continue
             identity = Identity(**record)
-            known.add(identity.id)
+            known.add(identity_id)
             if identity.retired_at is not None:
-                self.identities.pop(identity.id, None)
+                self.identities.pop(identity_id, None)
                 self._retired.append(identity)
-                continue
-            if not identity.listing_healthy:
-                identity.listing_refresh_at = listing_refresh_at
-            self.identities[identity.id] = identity
-        for identity in list(self.identities.values()):
-            if not self.profile(identity).is_dir():
+            elif (
+                identity.static_line is not None
+                and bindings.get(identity.static_line) != identity_id
+            ):
+                # Redis may still hold the active record of a superseded generation.
+                self._mark_retired(identity, "静态线路已更换身份", time.time())
+            elif identity.static_line is None and not self.profile(identity).is_dir():
                 self.retire(identity, "资料目录不见了")
+            else:
+                if not identity.listing_healthy:
+                    identity.listing_refresh_at = listing_refresh_at
+                self.identities[identity_id] = identity
+        return known
+
+    def _restore_pooled_profiles(self, known: set[str]) -> None:
         if self._root.is_dir():
             for path in self._root.iterdir():
                 if path.name not in known and IDENTITY_ID.fullmatch(path.name) and path.is_dir():
                     self.identities[path.name] = Identity(path.name)
 
+    def _collect_retired_static_profiles(self) -> None:
+        static_root = self._root / "static"
+        if static_root.is_dir():
+            active = {item.id for item in self.identities.values() if item.static_line is not None}
+            self._retired_static_dirs.update(
+                path for path in static_root.iterdir()
+                if IDENTITY_ID.fullmatch(path.name) and path.name not in active and path.is_dir()
+            )
+
+    def _commit_static(self, identity: Identity, updated: Identity) -> None:
+        line = updated.static_line
+        assert line is not None
+        previous_update = max(identity.static_updated_at, identity.last_used_at)
+        updated.static_updated_at = max(time.time(), previous_update + 0.000001)
+        record = updated.record()
+        self._save_static_binding(line, record)
+        vars(identity).update(vars(updated))
+        self._dirty[identity.id] = record
+
+    def _save_static_binding(self, line: str, record: IdentityRecord) -> None:
+        directory = self._root / "static" / ".bindings"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{sha256(line.encode()).hexdigest()}.json"
+        with NamedTemporaryFile(mode="w", dir=directory, encoding="utf-8", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(record, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    async def _clean_retired_static_profiles(self) -> None:
+        static_root = self._root.resolve() / "static"
+        for profile in tuple(self._retired_static_dirs):
+            if profile.resolve() != static_root / profile.name:
+                log.warning("跳过静态资料目录清理：%s 指向资料根目录之外", profile)
+                self._retired_static_dirs.discard(profile)
+                continue
+            try:
+                await self._browsers.remove_profile(profile)
+            except FileNotFoundError:
+                pass
+            except (BrowserError, OSError) as error:
+                log.warning("退休的静态资料目录暂未清理：%s：%s", profile, error)
+                continue
+            self._retired_static_dirs.discard(profile)
+
     async def persist(self) -> None:
+        await self._clean_retired_static_profiles()
         pending = self._dirty.copy()
         if not pending:
             return
@@ -186,19 +316,24 @@ class IdentityPool:
             await asyncio.sleep(1)
 
     def profile(self, identity: Identity) -> Path:
-        return self._root / identity.id
+        root = self._root / "static" if identity.static_line is not None else self._root
+        return root / identity.id
 
     def summary(self) -> dict[str, int]:
         """采集可用数含正在使用的健康身份。"""
         now = time.time()
-        states = Counter(self._state(identity, now) for identity in self.identities.values())
+        states = Counter(
+            self._state(identity, now)
+            for identity in self.identities.values()
+            if identity.static_line is None
+        )
         return {
             "target": self.target,
             "ready": states["ready"] + states["in_use"],
             "in_use": states["in_use"],
             "warming": len(self._warming),
             "cooling": states["cooling"],
-            "total": len(self.identities),
+            "total": states.total(),
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -262,7 +397,7 @@ class IdentityPool:
     def _usable_session(self, identity: Identity, now: float) -> bool:
         return (
             identity.cooldown_until <= now
-            and identity.browser == self.browser
+            and (identity.static_line is not None or identity.browser == self.browser)
             and identity.fresh(now)
         )
 
@@ -271,7 +406,9 @@ class IdentityPool:
         return [
             identity
             for identity in self.identities.values()
-            if not identity.busy and self._usable_session(identity, now)
+            if identity.static_line is None
+            and not identity.busy
+            and self._usable_session(identity, now)
         ]
 
     def available_for_crawl(self) -> list[Identity]:
@@ -305,6 +442,74 @@ class IdentityPool:
         identity.listing_probe = for_listing and not identity.listing_healthy
         return identity
 
+    def take_static(self, line: str) -> Identity:
+        """只借同一条静态线路的资料，新线路直接从独立的空资料启动。"""
+        identity = next(
+            (item for item in self.identities.values() if item.static_line == line), None
+        )
+        now = time.time()
+        if identity is not None:
+            remaining = max(identity.cooldown_until, identity.static_ready_at) - now
+            if identity.busy or remaining > 0:
+                raise Wait(
+                    max(1, remaining),
+                    "静态线路的身份正在使用或冷却",
+                    CRAWL,
+                    code=STATIC_IDENTITY_WAIT,
+                )
+            if identity.static_risk is not None:
+                self.retire(identity, identity.static_risk)
+                identity = None
+        if identity is None:
+            identity = Identity(uuid4().hex[:12], static_line=line)
+            self._commit_static(identity, identity)
+            self.identities[identity.id] = identity
+        identity.busy = True
+        return identity
+
+    async def warm_static(self, identity: Identity, page: Page) -> bool:
+        try:
+            async with asyncio.timeout(STATIC_WARM_TIMEOUT):
+                response = await _warm_home(page, STATIC_WARM_TIMEOUT * 1000)
+                if response is not None and response.status >= 400:
+                    return False
+                while not await has_ttwid(page):
+                    await asyncio.sleep(0.25)
+        except (TimeoutError, BrowserError):
+            return False
+        self._commit_static(identity, replace(identity, warmed=True))
+        return True
+
+    def give_back_static(
+        self, identity: Identity, outcome: str, session: Session | None, retry_after: int | None
+    ) -> None:
+        now = time.time()
+        updated = replace(identity, busy=False, last_used_at=now)
+        risky = outcome in {"suspect", "rate_limited", "throttled"}
+        if outcome != "unused":
+            updated.static_ready_at = now + random.uniform(2, 4)
+        if risky:
+            updated.static_risk = outcome
+            updated.cooldown_until = max(
+                updated.cooldown_until, now + max(self._listing_hold, COOLDOWN, retry_after or 0)
+            )
+            updated.session, updated.warmed_at = None, 0
+        elif session is not None and outcome == "normal":
+            self._refresh_session(updated, session)
+        try:
+            self._commit_static(identity, updated)
+        finally:
+            identity.busy = False
+        if risky:
+            self._browsers.invalidate(self.profile(identity))
+
+    def has_pooled_download_session(self) -> bool:
+        now = time.time()
+        return any(
+            item.static_line is None and self._usable_session(item, now)
+            for item in self.identities.values()
+        )
+
     async def take_for_download(self) -> Identity:
         """等正在取链或采集的身份释放。没有有效会话时，交回调度中心稍后重试。"""
         try:
@@ -314,8 +519,7 @@ class IdentityPool:
                     try:
                         return self.take()
                     except Wait:
-                        now = time.time()
-                        if not any(self._usable_session(i, now) for i in self.identities.values()):
+                        if not self.has_pooled_download_session():
                             raise
                     await self._available_changed.wait()
         except TimeoutError:
@@ -382,11 +586,12 @@ class IdentityPool:
         """回记下载结果，保留该身份当前的借用状态。"""
         self.note("download", not blocked)
         identity = self.identities.get(identity_id)
-        if identity is None:
+        if identity is None or identity.static_risk is not None:
             return
         now = time.time()
+        updated = replace(identity) if identity.static_line is not None else identity
         if blocked:
-            self._block(identity, now, token)
+            self._block(updated, now, token)
         elif (
             succeeded
             and identity.cooldown_until <= now
@@ -394,9 +599,11 @@ class IdentityPool:
             and (token is None or identity.session.token == token)
         ):
             # 并发下载中的旧会话成功不能清掉新会话的失败次数。
-            identity.fails = 0
+            updated.fails = 0
         else:
             return
+        if updated is not identity:
+            self._commit_static(identity, updated)
         self._save_use(identity, now)
 
     def _block(self, identity: Identity, now: float, token: str | None = None) -> None:
@@ -410,23 +617,40 @@ class IdentityPool:
     def _save_use(self, identity: Identity, now: float) -> None:
         if identity.fails >= RETIRE_FAILS and not identity.busy:
             return self.retire(identity, f"下载连续 {identity.fails} 次被拒")
-        self._dirty[identity.id] = identity.record()
+        if identity.static_line is None:
+            self._dirty[identity.id] = identity.record()
         if not identity.fresh(now, REFRESH_AFTER):
             self._wake.set()
 
     def refreshed(self, identity: Identity, session: Session) -> None:
         """用浏览器时顺带拿到了新的 Cookie。"""
+        if identity.static_line is None:
+            self._refresh_session(identity, session)
+        else:
+            updated = replace(identity)
+            if self._refresh_session(updated, session):
+                self._commit_static(identity, updated)
+
+    @staticmethod
+    def _refresh_session(identity: Identity, session: Session) -> bool:
         now = time.time()
         if session.token and identity.cooldown_until <= now:
+            if identity.static_line is not None:
+                identity.browser = session.browser
             identity.session, identity.warmed_at = session, now
             identity.warm_retry_at = 0
+            return True
+        return False
 
     def refresh(self, identity: Identity) -> None:
         """账号池页面要求立即刷新：当作过期，后台循环下一个就预热它。"""
         self._browsers.invalidate(self.profile(identity))
-        if identity.listing_healthy:
-            identity.warmed_at = 0
-        identity.warm_retry_at = 0
+        updated = replace(identity) if identity.static_line is not None else identity
+        if updated.listing_healthy:
+            updated.warmed_at = 0
+        updated.warm_retry_at = 0
+        if updated is not identity:
+            self._commit_static(identity, updated)
         self._wake.set()
         self._available_changed.set()
 
@@ -453,6 +677,11 @@ class IdentityPool:
             until = max(until, self._last_warm_started + self._warm_recovery)
         return max(0, until - now)
 
+    def pause_static_warm(self, seconds: float) -> None:
+        if self.static_crawl_allowed:
+            self._static_warm_until = max(self._static_warm_until, time.monotonic() + seconds)
+            self._wake.set()
+
     async def run(self) -> None:
         jobs: set[asyncio.Task[None]] = set()
 
@@ -465,7 +694,7 @@ class IdentityPool:
                 while True:
                     self._wake.clear()
                     now = time.monotonic()
-                    delay = self._warm_delay(now)
+                    delay = max(self._warm_delay(now), self._static_warm_until - now)
                     slots = self.warm_slots - len(jobs)
                     if self._warm_recovery and self._under_pressure(now):
                         slots = min(slots, 1 - len(jobs))
@@ -539,10 +768,11 @@ class IdentityPool:
                 identity, now
             )
 
-        available = sum(ready(identity) for identity in self.identities.values())
+        pooled = [item for item in self.identities.values() if item.static_line is None]
+        available = sum(ready(identity) for identity in pooled)
         candidates = [
             identity
-            for identity in self.identities.values()
+            for identity in pooled
             if not identity.busy
             and identity.cooldown_until <= now
             and identity.warm_retry_at <= now
@@ -585,20 +815,38 @@ class IdentityPool:
         if stale is not None and stale.consecutive_failures < COUNTED_FAILS:
             return stale
         pending_new = sum(key not in self.identities for key in self._warming)
-        if len(self.identities) + pending_new < self.target * MAX_FACTOR:
+        if len(pooled) + pending_new < self.target * MAX_FACTOR:
             return Identity(uuid4().hex[:12])
         return stale
+
+    async def _warm_lease(self, bootstrap: bool) -> Lease:
+        async with self._warm_lease_lock if self.static_crawl_allowed else nullcontext():
+            if self._static_warm_until > time.monotonic():
+                raise Wait(1, "静态线路预热等待", code=WARM_LOCAL_WAIT)
+            try:
+                lease = await self._scheduler.lease(
+                    CRAWL, avoid=self._avoid, purpose="warm", warm_bootstrap=bootstrap
+                )
+            except Wait as wait:
+                if wait.code == STATIC_BACKOFF:
+                    self.pause_static_warm(max(1, wait.seconds))
+                raise
+            if lease.static_proxy:
+                self.pause_static_warm(STATIC_WARM_RECHECK)
+                await self._scheduler.release(lease, "unused")
+                raise Wait(STATIC_WARM_RECHECK, "静态线路由采集任务启动独立身份")
+            return lease
 
     async def _warm(self, identity: Identity) -> bool:
         """预热：打开首页等页面数据出现，拿到 tt_chain_token 才算成功。新建的成功后才加入身份池。"""
         session_now = time.time()
         bootstrap = self._crawl_policy and not any(
-            item.listing_refresh_at is None and self._usable_session(item, session_now)
+            item.static_line is None
+            and item.listing_refresh_at is None
+            and self._usable_session(item, session_now)
             for item in self.identities.values()
         )
-        lease = await self._scheduler.lease(
-            CRAWL, avoid=self._avoid, purpose="warm", warm_bootstrap=bootstrap
-        )
+        lease = await self._warm_lease(bootstrap)
         warm_started_at = time.monotonic()
         session, detail = None, "预热没拿到 tt_chain_token"
         started = skipped = False
@@ -613,7 +861,7 @@ class IdentityPool:
                     self._record_warm_start(now)
                 self._active_warms += 1
                 started = True
-                await page.goto(tiktok.HOME, wait_until="domcontentloaded", timeout=WARM_TIMEOUT)
+                await _warm_home(page)
                 await page.wait_for_selector(
                     f"#{tiktok.DATA_ID}", state="attached", timeout=WARM_TIMEOUT
                 )
@@ -660,7 +908,7 @@ class IdentityPool:
         self._dirty[identity.id] = identity.record()
         self.identities[identity.id] = identity
         for other in list(self.identities.values()):
-            if other.browser != self.browser and not other.busy:
+            if other.static_line is None and other.browser != self.browser and not other.busy:
                 self.retire(other, f"Chrome 从 {other.browser} 换成了 {self.browser}")
         return True
 
@@ -679,11 +927,22 @@ class IdentityPool:
 
     def retire(self, identity: Identity, reason: str) -> None:
         """退休身份，后台会补一个新的。"""
-        identity.retired_at, identity.retire_reason = time.time(), reason
+        retired_at = time.time()
+        if identity.static_line is not None:
+            self._commit_static(
+                identity, replace(identity, retired_at=retired_at, retire_reason=reason)
+            )
+        self._mark_retired(identity, reason, retired_at)
+
+    def _mark_retired(self, identity: Identity, reason: str, retired_at: float) -> None:
+        if identity.retired_at is None:
+            identity.retired_at, identity.retire_reason = retired_at, reason
+            self._dirty[identity.id] = identity.record()
         self.identities.pop(identity.id, None)
-        if not self._keep_profile_dirs:
+        if identity.static_line is not None:
+            self._retired_static_dirs.add(self.profile(identity))
+        elif not self._keep_profile_dirs:
             shutil.rmtree(self.profile(identity), ignore_errors=True)
-        self._dirty[identity.id] = identity.record()
         self._retired.append(identity)
         log.info("身份 %s 退休：%s", identity.id, reason)
         self._wake.set()

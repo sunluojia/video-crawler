@@ -14,9 +14,22 @@ from uuid import uuid4
 import httpx
 from redis.exceptions import RedisError
 
-from video_crawler.download import DownloadedVideo, Downloader, PreparedTar
+from video_crawler.download import (
+    CachedMedia,
+    CacheLookup,
+    CacheState,
+    DownloadedVideo,
+    Downloader,
+    PreparedTar,
+)
 from video_crawler.errors import CRAWL_WAIT_CODES, Gone, Retry, Wait, crawl_identity_hold
-from video_crawler.scheduler import DOWNLOAD, ClaimedTask, Scheduler
+from video_crawler.scheduler import (
+    DOWNLOAD,
+    STATIC_BACKOFF,
+    STATIC_IDENTITY_WAIT,
+    ClaimedTask,
+    Scheduler,
+)
 from video_crawler.settings import Settings
 
 log = logging.getLogger(__name__)
@@ -41,7 +54,7 @@ class Runner:
         *,
         available_identities: Callable[[], int],
         publish: Callable[[dict], Awaitable[None]],
-        cached_download: Callable[[str | None], bool] | None = None,
+        pause_static_warm: Callable[[float], None] | None = None,
         available_crawl_identities: Callable[[], int] | None = None,
         settings: Settings | None = None,
         downloader: Downloader | None = None,
@@ -50,14 +63,15 @@ class Runner:
         self._available_identities = available_identities
         self._available_crawl_identities = available_crawl_identities
         self._crawl_policy = bool(settings and settings.crawl_policy_enabled)
+        self._static_crawl_allowed = bool(settings and not settings.crawl_require_dynamic_proxy)
         self._crawl_defer_max = settings.crawl_defer_max_seconds if settings else 30
         self._crawl_dynamic_backoff = (
             settings.crawl_dynamic_retry_seconds
             if settings and settings.crawl_dynamic_fast_mode
             else BACKOFF
         )
-        self._crawl_pause = (0.0, "")
-        self._cached_download = cached_download
+        self._crawl_pause = (0.0, "", False)
+        self._pause_static_warm = pause_static_warm
         self.slots = slots.copy()
         """每类并发由心跳下发，调小时进行中的做完为止。"""
         self.running: Jobs = {}
@@ -205,30 +219,36 @@ class Runner:
     def _pause_crawl(self, wait: Wait) -> float:
         seconds = max(wait.seconds, 1)
         until = time.monotonic() + seconds
+        full_defer = wait.code == STATIC_BACKOFF
+        if full_defer and self._pause_static_warm is not None:
+            self._pause_static_warm(seconds)
         if until > self._crawl_pause[0]:
-            self._crawl_pause = until, wait.reason
+            self._crawl_pause = until, wait.reason, full_defer
             log.info("采集认领暂停 %.1f 秒 [%s]：%s", seconds, wait.code, wait.reason)
-        return min(seconds, self._crawl_defer_max)
+        return seconds if full_defer else min(seconds, self._crawl_defer_max)
 
     def _crawl_available(self, available: int) -> int:
         if self._crawl_policy and self._available_crawl_identities is not None:
             return min(available, self._available_crawl_identities())
         return available
 
-    def _ready_capacity(self, available: int) -> dict[str, int]:
+    async def _ready_capacity(self, available: int) -> dict[str, int]:
         capacity = self._claim_capacity()
-        capacity[CRAWL_CREATOR] = min(capacity[CRAWL_CREATOR], self._crawl_available(available))
+        crawl_ready = self._crawl_available(available)
+        if crawl_ready or not self._static_crawl_allowed:
+            capacity[CRAWL_CREATOR] = min(capacity[CRAWL_CREATOR], crawl_ready)
         if (
             capacity[DOWNLOAD_VIDEO]
+            and not self._static_crawl_allowed
             and not available
-            and not (self._cached_download and self._cached_download(None))
+            and not (self._downloader and await self._downloader.has_any_cached_media())
         ):
             capacity[DOWNLOAD_VIDEO] = 0
         return capacity
 
     async def _fill(self) -> None:
         available = self._available_identities()
-        capacity = self._ready_capacity(available)
+        capacity = await self._ready_capacity(available)
         if not any(capacity.values()):
             return
         if available == 1 and all(capacity.values()):
@@ -238,7 +258,7 @@ class Runner:
             self._preferred = other
             if (await self._claim({preferred: capacity[preferred]}))[preferred]:
                 return
-            if slots := self._ready_capacity(self._available_identities())[other]:
+            if slots := (await self._ready_capacity(self._available_identities()))[other]:
                 await self._claim({other: slots})
             return
 
@@ -249,7 +269,7 @@ class Runner:
         claimed = await self._claim({kind: slots for kind, slots in capacity.items() if slots})
         if reserved and not claimed[DOWNLOAD_VIDEO] and claimed[CRAWL_CREATOR] == available - 1:
             spare = min(available - claimed[CRAWL_CREATOR], self._available_identities())
-            if slots := self._ready_capacity(spare)[CRAWL_CREATOR]:
+            if slots := (await self._ready_capacity(spare))[CRAWL_CREATOR]:
                 await self._claim({CRAWL_CREATOR: slots})
 
     async def _claim(self, kinds: dict[str, int]) -> Counter[str]:
@@ -272,18 +292,32 @@ class Runner:
         kinds = request
         controls: set[tuple[str, str]] = set()
         self._claim_controls = controls
+        cache: dict[str, CachedMedia | None] = {}
         try:
-            if self._crawl_policy and kinds.get(CRAWL_CREATOR, 0):
+            if (self._crawl_policy or self._static_crawl_allowed) and kinds.get(CRAWL_CREATOR):
                 claimed, wait = await self._scheduler.claim_with_wait(kinds)
-                if wait and wait.code in CRAWL_WAIT_CODES:
+                if wait and (
+                    wait.code == STATIC_BACKOFF
+                    or (self._crawl_policy and wait.code in CRAWL_WAIT_CODES)
+                ):
                     self._pause_crawl(wait)
             else:
                 claimed = await self._scheduler.claim(kinds)
+            if (
+                self._downloader
+                and not self._static_crawl_allowed
+                and not self._available_identities()
+            ):
+                for task in claimed:
+                    if task.kind != DOWNLOAD_VIDEO:
+                        continue
+                    work_id = task.body.get("work", {}).get("work_id")
+                    if work_id is not None and work_id not in cache:
+                        cache[work_id] = await self._downloader.cached_media(work_id)
         finally:
             self._claim_controls = None
         capacity, available = self._capacity(), self._available_identities()
         crawl_ready = self._crawl_available(available)
-        can_prepare = available > 0
         counts = Counter(task.kind for task in claimed)
         for task in claimed:
             if any(
@@ -296,28 +330,31 @@ class Runner:
             if not self._claiming:
                 self._return(task, "本机正在退出")
                 continue
+            cached: CacheLookup = CacheState.UNCHECKED
             if task.kind == CRAWL_CREATOR:
                 if ("pause", task.batch_id) in controls:
                     self._return(task, "批次已暂停")
                     continue
                 # 调度中心允许新认领时，以其批次状态为准，补上可能漏收的恢复通知。
                 self.paused_batches.discard(task.batch_id)
-                until, reason = self._crawl_pause
-                remaining = until - time.monotonic()
-                if remaining > 0:
-                    self._return(task, reason, seconds=min(remaining, self._crawl_defer_max))
+                until, reason, full_defer = self._crawl_pause
+                paused_for = until - time.monotonic()
+                if paused_for > 0:
+                    seconds = paused_for if full_defer else min(paused_for, self._crawl_defer_max)
+                    self._return(task, reason, seconds=seconds)
                     counts[CRAWL_CREATOR] -= 1
                     continue
-                if not crawl_ready and available > 0:
+                if not self._static_crawl_allowed and not crawl_ready and available > 0:
                     wait = crawl_identity_hold()
                     self._return(task, wait.reason, seconds=self._pause_crawl(wait))
                     counts[CRAWL_CREATOR] -= 1
                     continue
-                has_identity = crawl_ready > 0
+                has_identity = self._static_crawl_allowed or crawl_ready > 0
             else:
                 work_id = task.body.get("work", {}).get("work_id")
-                has_identity = can_prepare or bool(
-                    self._cached_download and work_id is not None and self._cached_download(work_id)
+                cached = cache.get(work_id, CacheState.UNCHECKED)
+                has_identity = (
+                    self._static_crawl_allowed or available > 0 or isinstance(cached, tuple)
                 )
             if not capacity.get(task.kind, 0) or not has_identity:
                 if not has_identity:
@@ -328,11 +365,11 @@ class Runner:
                 for previous, job in jobs.values():
                     if previous.task_id == task.task_id:
                         self._stop(job)
-            job = asyncio.create_task(self.attempt(task))
+            job = asyncio.create_task(self.attempt(task, cached))
             self.running[task.attempt_id] = task, job
             job.add_done_callback(partial(self._finished, self.running, task))
             capacity[task.kind] -= 1
-            if task.kind == CRAWL_CREATOR:
+            if task.kind == CRAWL_CREATOR and crawl_ready > 0:
                 available -= 1
                 crawl_ready -= 1
         return counts
@@ -397,19 +434,18 @@ class Runner:
                 if task.batch_id == batch_id or task.task_id == task_id:
                     self._stop(job)
 
-    async def attempt(self, task: ClaimedTask) -> None:
+    async def attempt(self, task: ClaimedTask, cached: CacheLookup = CacheState.UNCHECKED) -> None:
         async with asyncio.TaskGroup() as group:
             group.create_task(self._accept(task))
-            result = await self._execute(task)
+            result = await self._execute(task, cached)
         if result is not None:
             await self._publish_result(result)
 
-    async def _execute(self, task: ClaimedTask) -> dict | None:
+    async def _execute(self, task: ClaimedTask, cached: CacheLookup) -> dict | None:
         try:
             async with asyncio.timeout(LIMITS[task.kind]):
-                if self._preextract_slots is not None and task.kind == DOWNLOAD_VIDEO:
-                    assert self._downloader is not None
-                    video = await self._downloader.download(task)
+                if self._downloader is not None and task.kind == DOWNLOAD_VIDEO:
+                    video = await self._downloader.download(task, cached=cached)
                     fields = None
                 else:
                     video = None
@@ -421,13 +457,14 @@ class Runner:
                 raise asyncio.CancelledError from error
             if isinstance(error, Wait):
                 retry_after = max(error.seconds, 1)
-                if (
-                    self._crawl_policy
-                    and task.kind == CRAWL_CREATOR
-                    and error.code in CRAWL_WAIT_CODES
+                if task.kind == CRAWL_CREATOR and (
+                    error.code == STATIC_BACKOFF
+                    or (self._crawl_policy and error.code in CRAWL_WAIT_CODES)
                 ):
                     retry_after = self._pause_crawl(error)
-                else:
+                elif error.code == STATIC_BACKOFF:
+                    retry_after = min(retry_after, self._crawl_defer_max)
+                elif error.code != STATIC_IDENTITY_WAIT:
                     self._pause_claims(retry_after, error.use)
                 await self._defer(task, retry_after, error.reason)
                 return None

@@ -6,11 +6,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from video_crawler.errors import Retry
-from video_crawler.scheduler import CRAWL
 from video_crawler.tiktok_client import (
-    CrawlWait,
     CreatorProfile,
     HttpResponse,
+    HttpStatusError,
     ProfileClient,
     parse_profile,
     transport,
@@ -134,6 +133,8 @@ async def test_fetch_profile(get: AsyncMock, cookies: dict[str, str] | None) -> 
         timeout=5,
         line="line-a",
         step="达人主页",
+        session=None,
+        on_bytes=None,
     )
 
 
@@ -161,21 +162,17 @@ async def test_fetch_retries_http_failure_once_then_raises(get: AsyncMock) -> No
     assert get.await_count == 2
 
 
-@pytest.mark.parametrize(
-    ("status", "seconds", "outcome"), [(429, 17, "throttled"), (407, 60, "auth_failed")]
-)
+@pytest.mark.parametrize("status", [429, 407])
 @pytest.mark.parametrize("first_attempt_fails", [False, True])
 async def test_fetch_waits_on_http_status(
-    get: AsyncMock, status: int, seconds: int, outcome: str, first_attempt_fails: bool
+    get: AsyncMock, status: int, first_attempt_fails: bool
 ) -> None:
     wait_response = HttpResponse(status, b"", {"retry-after": "17"})
     responses = [HttpResponse(503, b"", {})] if first_attempt_fails else []
     get.side_effect = [*responses, wait_response]
-    with pytest.raises(CrawlWait) as failure:
+    with pytest.raises(HttpStatusError) as failure:
         await ProfileClient("test-agent").fetch("alice")
-    assert failure.value.use == CRAWL
-    assert failure.value.seconds == seconds
-    assert failure.value.outcome == outcome
+    assert (failure.value.status, failure.value.retry_after) == (status, "17")
     assert get.await_count == (2 if first_attempt_fails else 1)
 
 

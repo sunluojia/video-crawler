@@ -82,6 +82,11 @@ def is_media_url(url: str) -> bool:
     )
 
 
+def is_media_content_type(value: str) -> bool:
+    kind = value.partition(";")[0].strip().lower()
+    return kind.startswith(("video/", "audio/")) or kind == "application/octet-stream"
+
+
 def scope(raw: str | None) -> dict | None:
     """页面数据里的 __DEFAULT_SCOPE__；没有或解析不了时返回 None，多半是停在了挑战页。"""
     try:
@@ -380,6 +385,15 @@ class MediaCache:
             return None
         return MediaLinks("", tuple(urls), time.monotonic(), (user_agent, token))
 
+    def has_shared(self) -> bool:
+        if self._redis is None:
+            return False
+        try:
+            return next(self._redis.scan_iter(match=self._key("*")), None) is not None
+        except RedisError as error:
+            log.debug("检查共享直链缓存失败：%s", error)
+            return False
+
     def has_usable(self, usable_identity: Callable[[str], bool]) -> bool:
         self._prune(time.monotonic())
         return any(usable_identity(links.identity_id) for links in self._entries.values())
@@ -430,7 +444,7 @@ class Listing:
         more, items = page.get("hasMore"), page.get("itemList")
         if not isinstance(more, (bool, int)) or more not in (0, 1):
             raise ValueError("作品列表缺少有效的 hasMore")
-        if items is None and not more and ("itemList" in page or "statusCode" in page):
+        if items is None and not more:
             items = []
         if not isinstance(items, list):
             raise ValueError("作品列表缺少有效的 itemList")

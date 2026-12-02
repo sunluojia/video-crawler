@@ -1,6 +1,7 @@
 """Read creator profiles from TikTok's server-rendered page data."""
 
-from collections.abc import Mapping
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 
@@ -12,6 +13,27 @@ from . import transport
 PROFILE_URL = "https://www.tiktok.com/@{handle}"
 USER_GONE = 10221
 USER_PRIVATE = 10222
+
+
+# Explicit block pages, excluding generic verification prompts and script/asset names.
+_HARD_BLOCK = re.compile(
+    rb"<(?:title|h[1-3])\b[^>]*>\s*(?:captcha\b|access (?:denied|blocked)\b"
+    rb'|request blocked\b)|\bid=["\'](?:captcha-verify-container|cf-challenge-running)["\']',
+    re.IGNORECASE,
+)
+
+
+def response_block(
+    status: int, headers: Mapping[str, str], step: str, body: bytes = b""
+) -> transport.HttpStatusError | None:
+    retry_after = headers.get("retry-after")
+    if error := transport.http_status_error(status, retry_after, step):
+        return error
+    if headers.get("cf-mitigated") == "challenge" or (
+        body.lstrip().startswith(b"<") and _HARD_BLOCK.search(body)
+    ):
+        return transport.HttpStatusError(status, retry_after, f"{step}触发 WAF 或验证码封锁")
+    return None
 
 
 @dataclass(frozen=True)
@@ -93,7 +115,13 @@ class ProfileClient:
     language: str = "en-US"
     session: transport.HttpSession | None = None
 
-    async def fetch(self, handle: str, *, line: str | None = None) -> CreatorProfile:
+    async def fetch(
+        self,
+        handle: str,
+        *,
+        line: str | None = None,
+        on_bytes: Callable[[int, int], None] | None = None,
+    ) -> CreatorProfile:
         """Fetch a creator page and retry an ordinary HTTP failure once."""
         step = "达人主页"
         headers = {
@@ -104,7 +132,6 @@ class ProfileClient:
         if cookie := transport.cookie_header(self.cookies):
             headers["cookie"] = cookie
 
-        extra: dict[str, object] = {"session": self.session} if self.session is not None else {}
         request = partial(
             transport.async_get,
             PROFILE_URL.format(handle=handle),
@@ -113,23 +140,24 @@ class ProfileClient:
             timeout=self.timeout,
             line=line,
             step=step,
-            **extra,
+            session=self.session,
+            on_bytes=on_bytes,
         )
-        response = await request()
-        if wait := transport.http_wait_for_status(
-            response.status, response.headers.get("retry-after"), step
-        ):
-            raise wait
-        if response.status != 200:
+        for _ in range(2):
             response = await request()
-            if wait := transport.http_wait_for_status(
-                response.status, response.headers.get("retry-after"), step
-            ):
-                raise wait
-            if response.status != 200:
-                raise Retry(f"达人主页 HTTP {response.status}", line)
+            body = response.body if response.status != 200 else b""
+            if error := response_block(response.status, response.headers, step, body):
+                raise error
+            if response.status == 200:
+                break
+        else:
+            raise Retry(f"达人主页 HTTP {response.status}", line)
 
         profile = parse_profile(response.text)
+        if profile is not None and (profile.unique_id or profile.is_gone or profile.is_private):
+            return profile
+        if error := response_block(response.status, response.headers, step, response.body):
+            raise error
         if profile is None:
             raise Retry("达人主页没有页面数据（可能停在挑战页或改版）", line)
         return profile

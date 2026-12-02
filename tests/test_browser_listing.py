@@ -9,7 +9,7 @@ from video_crawler.browser import Session
 from video_crawler.errors import Retry
 from video_crawler.tiktok import ITEM_LIST, Listing
 from video_crawler.tiktok_client import (
-    CrawlWait,
+    HttpStatusError,
     ListingFailure,
     capture_listing_template,
     read_listing_via_browser,
@@ -86,9 +86,9 @@ async def test_template_capture_unroutes_on_timeout_or_throttle(page):
     page.unroute.assert_awaited_once_with(*page.route.await_args.args)
 
     page.goto.return_value = SimpleNamespace(status=429, headers={"retry-after": "12"})
-    with pytest.raises(CrawlWait) as wait:
+    with pytest.raises(HttpStatusError) as wait:
         await capture_listing_template(page, "alice")
-    assert wait.value.seconds == 12
+    assert (wait.value.status, wait.value.retry_after) == (429, "12")
     assert page.unroute.await_count == 2
     assert page.unroute.await_args.args == page.route.await_args.args
 
@@ -177,9 +177,9 @@ async def test_browser_reports_proxy_auth_without_reading_the_listing_body(page)
     page.goto.side_effect = lambda *_, **__: _emit(page, "response", response)
     listing = Listing(datetime.fromtimestamp(10, UTC), 3)
     observed = Mock()
-    with pytest.raises(CrawlWait) as error:
+    with pytest.raises(HttpStatusError) as error:
         await read_listing_via_browser(page, "alice", listing, line="line-a", on_response=observed)
-    assert error.value.outcome == "auth_failed"
+    assert error.value.status == 407
     observed.assert_called_once_with(407, None)
     response.body.assert_not_awaited()
     page.evaluate.assert_not_awaited()

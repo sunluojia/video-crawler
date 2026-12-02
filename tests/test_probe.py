@@ -71,7 +71,7 @@ async def test_creator_probe_uses_http_without_opening_chrome(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profile_client = Mock(return_value=Mock(fetch=AsyncMock(return_value=PROFILE)))
-    creator_client = Mock(return_value=Mock(fetch_items=AsyncMock(return_value=[])))
+    creator_client = Mock(return_value=Mock(fetch_page=AsyncMock(return_value=([], None))))
     browsers = Mock()
     monkeypatch.setattr(probe, "ProfileClient", profile_client)
     monkeypatch.setattr(probe, "CreatorListingClient", creator_client)
@@ -85,7 +85,7 @@ async def test_creator_probe_uses_http_without_opening_chrome(
     profile_client.assert_called_once_with(AGENT, cookies=None, proxy=PROXY, session=shared_session)
     profile_client.return_value.fetch.assert_awaited_once_with(HANDLE)
     creator_client.assert_called_once_with(AGENT, cookies={}, proxy=PROXY, session=shared_session)
-    creator_client.return_value.fetch_items.assert_awaited_once_with(HANDLE, PROFILE.sec_uid)
+    creator_client.return_value.fetch_page.assert_awaited_once_with(HANDLE, PROFILE.sec_uid)
     assert result.ok and result.creator_items == 0 and result.api_items is None
     assert (result.sec_uid, result.follower_count, result.video_count) == ("sec-id", 42, 3)
 
@@ -123,12 +123,12 @@ async def test_both_round_records_counts_and_keeps_partial_results(
     monkeypatch: pytest.MonkeyPatch, api_error: Wait | None
 ) -> None:
     profile_fetch = AsyncMock(return_value=PROFILE)
-    creator_fetch = AsyncMock(return_value=[{"id": "1"}])
+    creator_fetch = AsyncMock(return_value=([{"id": "1"}], None))
     post_fetch = AsyncMock(return_value={"itemList": []}, side_effect=api_error)
     post_client = Mock(return_value=Mock(fetch_page=post_fetch))
     monkeypatch.setattr(probe, "ProfileClient", Mock(return_value=Mock(fetch=profile_fetch)))
     monkeypatch.setattr(
-        probe, "CreatorListingClient", Mock(return_value=Mock(fetch_items=creator_fetch))
+        probe, "CreatorListingClient", Mock(return_value=Mock(fetch_page=creator_fetch))
     )
     monkeypatch.setattr(probe.tiktok_client, "PostListingClient", post_client)
 

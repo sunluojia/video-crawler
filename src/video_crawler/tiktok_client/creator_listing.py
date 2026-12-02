@@ -11,12 +11,12 @@ from urllib.parse import urlencode
 
 from video_crawler import tiktok
 from video_crawler.settings import MAX_VIDEO_HEIGHT
+from video_crawler.tiktok_client.profile import response_block
 from video_crawler.tiktok_client.transport import (
     HttpSession,
     ListingFailure,
     async_get,
     cookie_header,
-    http_wait_for_status,
 )
 
 CREATOR_ITEM_LIST = "https://www.tiktok.com/api/creator/item_list/"
@@ -39,6 +39,7 @@ def select_creator_works(
     *,
     cutoff: datetime,
     limit: int,
+    has_more: bool | None = None,
     on_media: Callable[[str, list[str]], None] | None = None,
     max_video_height: int = MAX_VIDEO_HEIGHT,
 ) -> CreatorListingResult:
@@ -46,7 +47,8 @@ def select_creator_works(
         return CreatorListingResult(settled=False, works=[], item_count=len(items))
 
     listing = tiktok.Listing(cutoff, limit, on_media=on_media, max_video_height=max_video_height)
-    has_more = len(items) >= CREATOR_BATCH_LIMIT
+    if has_more is None:
+        has_more = len(items) >= CREATOR_BATCH_LIMIT
     listing.add(
         "0",
         {
@@ -113,14 +115,15 @@ class CreatorListingClient:
         )
         return f"{CREATOR_ITEM_LIST}?{query}"
 
-    async def fetch_items(
+    async def fetch_page(
         self,
         handle: str,
         sec_uid: str,
         *,
         line: str | None = None,
         on_response: Callable[[int, int], None] | None = None,
-    ) -> list[dict]:
+        on_bytes: Callable[[int, int], None] | None = None,
+    ) -> tuple[list[dict], bool | None]:
         url = self.build_url(sec_uid)
         headers = {
             "user-agent": self.user_agent,
@@ -130,7 +133,6 @@ class CreatorListingClient:
         if cookies := cookie_header(self.cookies):
             headers["cookie"] = cookies
 
-        extra: dict[str, object] = {"session": self.session} if self.session is not None else {}
         empty_delays = iter(self.empty_delays)
         retried_500 = False
         while True:
@@ -141,15 +143,15 @@ class CreatorListingClient:
                 timeout=self.timeout,
                 line=line,
                 step="作品列表",
-                **extra,
+                session=self.session,
+                on_bytes=on_bytes,
             )
             if on_response is not None:
                 on_response(response.status, len(response.body))
-            wait = http_wait_for_status(
-                response.status, response.headers.get("retry-after"), "作品列表"
-            )
-            if wait is not None:
-                raise wait
+            if error := response_block(
+                response.status, response.headers, "作品列表", response.body
+            ):
+                raise error
             if response.status == 500 and not retried_500:
                 retried_500 = True
                 continue
@@ -173,7 +175,8 @@ class CreatorListingClient:
             raise ListingFailure("免签名作品列表返回失败状态或非对象", line)
         items = payload.get("itemList")
         if items is None:
-            return []
+            items = []
         if not isinstance(items, list):
             raise ListingFailure("免签名作品列表缺少有效的 itemList", line)
-        return items
+        more = payload.get("hasMore")
+        return items, bool(more) if isinstance(more, int) and more in (0, 1) else None

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import shutil
 import signal
 import sys
@@ -23,14 +24,21 @@ from video_crawler import download, materials, preextract, tiktok
 from video_crawler import runner as runner_module
 from video_crawler.api import control_api
 from video_crawler.browser import Browsers, Session
-from video_crawler.download import Downloader
+from video_crawler.download import CacheState, Downloader
 from video_crawler.errors import Gone, Retry, Wait
 from video_crawler.identities import Identity, IdentityPool
 from video_crawler.main import CrawlerServer, heartbeat, publish_event
 from video_crawler.materials import SharedMaterials
 from video_crawler.preextract import Bundle
 from video_crawler.runner import CRAWL_CREATOR, DOWNLOAD_VIDEO, Runner
-from video_crawler.scheduler import CRAWL, DOWNLOAD, ClaimedTask, Lease, Scheduler
+from video_crawler.scheduler import (
+    CRAWL,
+    DOWNLOAD,
+    STATIC_BACKOFF,
+    ClaimedTask,
+    Lease,
+    Scheduler,
+)
 from video_crawler.settings import Settings
 
 SLOTS = {CRAWL_CREATOR: 2, DOWNLOAD_VIDEO: 4}
@@ -73,7 +81,7 @@ def server(*tasks) -> SimpleNamespace:
 
 
 def run_with(
-    scheduler, handler, *, slots=SLOTS, available=lambda: 1, publish=None, cached_download=None
+    scheduler, handler, *, slots=SLOTS, available=lambda: 1, publish=None, downloader=None
 ) -> Runner:
     return Runner(
         scheduler,
@@ -81,7 +89,7 @@ def run_with(
         slots,
         available_identities=available,
         publish=publish or AsyncMock(),
-        cached_download=cached_download,
+        downloader=downloader,
     )
 
 
@@ -91,6 +99,28 @@ async def cancel_jobs(runner, *others):
         if not job.cancelling():
             job.cancel()
     await asyncio.gather(*jobs, return_exceptions=True)
+
+
+@pytest.mark.parametrize("outcome", ["transient", "rate_limited"])
+async def test_scheduler_releases_registered_static_lease_with_reported_outcome(outcome):
+    async def release(request):
+        assert request.url.path == "/api/proxy-leases/lease/release"
+        assert json.loads(request.content) == {
+            "outcome": outcome, "detail": "test response", "retry_after": 12,
+        }
+        return httpx.Response(204)
+
+    scheduler = Scheduler(Settings(service_token=TOKEN))
+    await scheduler._http.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(release), base_url="http://scheduler.test"
+    ) as client:
+        scheduler._http = client
+        lease = Lease("lease", "line", {"kind": "proxy", "dynamic": False})
+        assert lease.static_proxy
+        scheduler.leases.add(lease.id)
+        await scheduler.release(lease, outcome, "test response", 12)
+        assert not scheduler.leases
 
 
 async def test_crawl_policy_claim_wait_does_not_block_download_claims(claim_clock):
@@ -183,7 +213,9 @@ async def test_crawl_claim_race_uses_configured_policy_or_legacy_wait(claim_cloc
         SLOTS,
         available_identities=lambda: 2,
         publish=AsyncMock(),
-        settings=Settings(service_token=TOKEN, crawl_policy_enabled=enabled),
+        settings=Settings(
+            service_token=TOKEN, crawl_policy_enabled=enabled, crawl_require_dynamic_proxy=True
+        ),
     )
 
     await runner._claim({CRAWL_CREATOR: 1})
@@ -531,7 +563,7 @@ async def test_runner_pipelines_more_transfers_than_identities_and_allows_crawl(
         assert borrowed is identity and identity.busy and session is identity.session
         lookup.put_nowait(current.task_id)
         await may_resolve.wait()
-        return ["https://v16.tiktokcdn.com/video"]
+        return ["https://v16.tiktokcdn.com/video"], None
 
     async def fetch(_, credentials, referer, candidates, path, progress):
         assert credentials == ("ua", "test-token")
@@ -595,20 +627,85 @@ async def test_available_cache_lets_runner_claim_with_no_idle_identity():
     cache = tiktok.MediaCache()
     cache.remember("busy-profile", "7", ["https://v16.tiktokcdn.com/video"])
 
-    def cached_download(work_id):
-        return (
-            cache.has_usable(lambda _: True) if work_id is None else cache.get(work_id) is not None
-        )
-
-    runner = run_with(scheduler, handler, available=lambda: 0, cached_download=cached_download)
+    entry = cache.get("7"), ("UA", "token")
+    downloader = SimpleNamespace(
+        has_any_cached_media=AsyncMock(return_value=True),
+        material_capacity_available=AsyncMock(return_value=True),
+        cached_media=AsyncMock(side_effect=lambda work_id: entry if work_id == "7" else None),
+        download=handler,
+    )
+    runner = run_with(scheduler, handler, available=lambda: 0, downloader=downloader)
     await runner._fill()
     await asyncio.gather(*runner.jobs())
 
     scheduler.claim.assert_awaited_once_with({DOWNLOAD_VIDEO: 4})
-    handler.assert_awaited_once_with(cached)
+    handler.assert_awaited_once_with(cached, cached=entry)
     scheduler.defer.assert_awaited_once_with(
         uncached.attempt_id, 1, "本机身份或执行名额已变更", False, None
     )
+
+
+async def test_static_mode_runs_uncached_download_without_pooled_identities():
+    download_task = task()
+    scheduler = server(download_task)
+    handler = AsyncMock(return_value=None)
+    cached = AsyncMock(return_value=False)
+    runner = Runner(
+        scheduler,
+        {DOWNLOAD_VIDEO: handler},
+        {DOWNLOAD_VIDEO: 1},
+        available_identities=lambda: 0,
+        downloader=SimpleNamespace(
+            has_any_cached_media=cached,
+            material_capacity_available=AsyncMock(return_value=True),
+            download=handler,
+        ),
+        settings=Settings(service_token=TOKEN, crawl_require_dynamic_proxy=False),
+        publish=AsyncMock(),
+    )
+
+    await runner._fill()
+    await asyncio.gather(*runner.jobs())
+
+    scheduler.claim.assert_awaited_once_with({DOWNLOAD_VIDEO: 1})
+    handler.assert_awaited_once_with(download_task, cached=CacheState.UNCHECKED)
+    cached.assert_not_awaited()
+    scheduler.defer.assert_not_awaited()
+
+@pytest.mark.parametrize("before_attempt", [True, False], ids=["claim", "attempt"])
+async def test_static_backoff_pauses_only_crawl_at_zero_pooled_capacity(before_attempt):
+    waiting = Wait(180, "静态线路退避", CRAWL, code=STATIC_BACKOFF)
+    crawl, download = task(CRAWL_CREATOR), task(DOWNLOAD_VIDEO, task_id="download")
+    scheduler = server()
+    scheduler.claim_with_wait = AsyncMock(
+        return_value=([download], waiting) if before_attempt else ([crawl, download], None)
+    )
+    crawl_handler = AsyncMock(side_effect=waiting)
+    download_handler = AsyncMock(return_value=None)
+    pause_warm = Mock()
+    runner = Runner(
+        scheduler,
+        {CRAWL_CREATOR: crawl_handler, DOWNLOAD_VIDEO: download_handler},
+        SLOTS,
+        available_identities=lambda: 0,
+        settings=Settings(service_token=TOKEN, crawl_require_dynamic_proxy=False),
+        pause_static_warm=pause_warm,
+        publish=AsyncMock(),
+    )
+
+    await runner._fill()
+    await asyncio.gather(*runner.jobs())
+    scheduler.claim_with_wait.assert_awaited_once_with(SLOTS)
+    download_handler.assert_awaited_once_with(download)
+    pause_warm.assert_called_once_with(180)
+    assert runner._claim_capacity() == {CRAWL_CREATOR: 0, DOWNLOAD_VIDEO: 4}
+    if before_attempt:
+        crawl_handler.assert_not_awaited()
+        scheduler.defer.assert_not_awaited()
+    else:
+        crawl_handler.assert_awaited_once_with(crawl)
+        scheduler.defer.assert_awaited_once_with(crawl.attempt_id, 180, waiting.reason, False, None)
+
 
 
 @pytest.mark.parametrize("terminal", ["video", "video-ready", "defer"])
@@ -893,7 +990,9 @@ async def test_download_progress_and_identity_are_released_when_control_cancels(
         await asyncio.Future()
 
     active = task()
-    settings = Settings(service_token=TOKEN, profile_root=tmp_path)
+    settings = Settings(
+        service_token=TOKEN, profile_root=tmp_path, crawl_require_dynamic_proxy=True
+    )
     scheduler = server(active)
     scheduler.lease = wait_for_line
     browsers = Browsers("chrome")
@@ -977,7 +1076,8 @@ def pipeline(tmp_path, monkeypatch):
             else SharedMaterials(tmp_path / "materials", max_waiting=20, max_age_seconds=3600)
         )
 
-        async def download(task, progress, path):
+        async def download(task, progress, path, *, cached):
+            assert cached is CacheState.UNCHECKED
             path.write_bytes(b"validated mp4")
             progress.stage = "downloading"
             progress.received_bytes = progress.total_bytes = path.stat().st_size
@@ -1264,7 +1364,9 @@ async def test_dynamic_crawl_fast_retry_preserves_avoid_and_attempt_limit(
         {CRAWL_CREATOR: 1},
         available_identities=lambda: 1,
         publish=publish,
-        settings=Settings(service_token=TOKEN, crawl_dynamic_fast_mode=enabled),
+        settings=Settings(
+            service_token=TOKEN, crawl_dynamic_fast_mode=enabled, crawl_require_dynamic_proxy=True
+        ),
     )
     await runner._fill()
     await asyncio.gather(*runner.jobs())

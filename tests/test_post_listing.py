@@ -6,7 +6,7 @@ import pytest
 from video_crawler.tiktok import Listing
 from video_crawler.tiktok_client import (
     BrowserFallbackNeeded,
-    CrawlWait,
+    HttpStatusError,
     ListingFailure,
     ListingTemplate,
     PostListingClient,
@@ -83,8 +83,8 @@ async def test_post_injects_a_device_id_and_resigns_each_retry(client, monkeypat
 @pytest.mark.parametrize(
     ("status", "body", "error_type", "attempts"),
     [
-        (407, b"", CrawlWait, 1),
-        (429, b"", CrawlWait, 1),
+        (407, b"", HttpStatusError, 1),
+        (429, b"", HttpStatusError, 1),
         (400, b'{"statusCode":10201}', ListingFailure, 1),
         (400, b"invalid", BrowserFallbackNeeded, 2),
         (403, b"", BrowserFallbackNeeded, 2),
@@ -99,9 +99,8 @@ async def test_post_classifies_failure(client, monkeypatch, status, body, error_
     with pytest.raises(error_type) as error:
         await client.fetch_page("0", line="line-a")
     assert get.await_count == attempts
-    if isinstance(error.value, CrawlWait):
-        assert error.value.outcome == ("throttled" if status == 429 else "auth_failed")
-        assert error.value.seconds == (12 if status == 429 else 60)
+    if isinstance(error.value, HttpStatusError):
+        assert (error.value.status, error.value.retry_after) == (status, "12")
     else:
         assert error.value.line == "line-a"
         if isinstance(error.value, ListingFailure):

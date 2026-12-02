@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import sys
@@ -488,6 +489,16 @@ class Browsers:
         except OSError:
             self._unreleased.add(profile)
             raise
+
+    async def remove_profile(self, profile: Path) -> None:
+        """Close Chrome and remove a retired profile while holding its reservation."""
+        self.invalidate(profile)
+        async with self._reserve(profile) as (key, hot):
+            if hot is not None:
+                await asyncio.shield(self._close_hot(key, hot))
+            if sys.platform == "linux" and key.is_dir():
+                await self._check_profile(key, mode="close")
+            await asyncio.to_thread(shutil.rmtree, key)
 
     @asynccontextmanager
     async def open(

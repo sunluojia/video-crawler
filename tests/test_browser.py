@@ -842,7 +842,7 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
         crawl_policy_enabled=True,
         keep_profile_dirs=True,
     )
-    lease = Lease("lease", "line", PROXY)
+    lease = Lease("lease", "line", {"kind": "local_port", "port": 8080, "dynamic": False})
     scheduler = SimpleNamespace(lease=AsyncMock(return_value=lease), release=AsyncMock())
     pool = IdentityPool(settings, Mock(), scheduler, manager)
     pool.target, pool.browser = 1, "146"
@@ -883,7 +883,7 @@ async def test_empty_listing_recovery_rebuilds_chrome_and_keeps_the_download_ses
     )
     monkeypatch.setattr(
         tiktok_client.CreatorListingClient,
-        "fetch_items",
+        "fetch_page",
         AsyncMock(side_effect=crawl.ListingFailure("empty", "line", "empty_response")),
     )
     crawler = crawl.Crawler(pool, scheduler, manager)
@@ -973,9 +973,9 @@ async def test_strict_crawl_and_warm_require_a_dynamic_proxy_before_chrome(
         status_code=0,
     )
     profile_fetch = AsyncMock(return_value=profile)
-    creator_fetch = AsyncMock(return_value=[])
+    creator_fetch = AsyncMock(return_value=([], None))
     monkeypatch.setattr(tiktok_client.ProfileClient, "fetch", profile_fetch)
-    monkeypatch.setattr(tiktok_client.CreatorListingClient, "fetch_items", creator_fetch)
+    monkeypatch.setattr(tiktok_client.CreatorListingClient, "fetch_page", creator_fetch)
     monkeypatch.setattr(identities, "session_of", AsyncMock(return_value=session))
     crawler = crawl.Crawler(pool, scheduler, manager)
     body = {
@@ -1067,7 +1067,7 @@ async def test_routine_http_crawl_does_not_launch_chrome(
         tiktok_client.ProfileClient, "fetch", AsyncMock(return_value=profile)
     )
     monkeypatch.setattr(
-        tiktok_client.CreatorListingClient, "fetch_items", AsyncMock(return_value=[])
+        tiktok_client.CreatorListingClient, "fetch_page", AsyncMock(return_value=([], None))
     )
     crawler = crawl.Crawler(pool, scheduler, manager)
     task = ClaimedTask(

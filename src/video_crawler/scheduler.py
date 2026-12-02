@@ -5,6 +5,8 @@ import logging
 from collections import Counter
 from collections.abc import AsyncIterator, Collection, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from math import ceil
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -21,8 +23,27 @@ log = logging.getLogger(__name__)
 CRAWL, DOWNLOAD = "crawler.crawl_creator", "crawler.download_video"
 """申请线路的用途：获取信息、下载视频。"""
 USE_NAMES = {CRAWL: "采集", DOWNLOAD: "下载"}
+STATIC_BACKOFF = "crawl_static_backoff"
+STATIC_IDENTITY_WAIT = "crawl_static_identity"
 type ListingResult = Literal["complete", "empty_response", "read_failed"]
 MAX_RETRY_AFTER = 2_147_483_647
+
+
+def retry_after_seconds(value: str | None) -> int:
+    """Read a Retry-After delay in seconds, including HTTP dates."""
+    if value is None:
+        return 60
+    try:
+        seconds = int(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+        except (ValueError, TypeError, OverflowError):
+            return 60
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        seconds = ceil((date - datetime.now(UTC)).total_seconds())
+    return min(max(seconds, 1), MAX_RETRY_AFTER)
 
 
 @dataclass(frozen=True)
@@ -54,6 +75,11 @@ class Lease:
     @property
     def dynamic(self) -> bool:
         return self.route["dynamic"]
+
+    @property
+    def static_proxy(self) -> bool:
+        """与调度中心风控的注册静态代理一致。"""
+        return self.route["kind"] == "proxy" and not self.dynamic
 
     @property
     def auth_failed(self) -> bool:
@@ -144,7 +170,12 @@ class Scheduler:
         warm_bootstrap: bool = False,
     ) -> Lease:
         """申请一条线路；分不到时抛 Wait，按调度中心给的时间再来。"""
-        body = {"device": self.instance, "use": use, "task_id": task_id, "avoid": list(avoid)}
+        body: dict[str, str | list[str] | bool | None] = {
+            "device": self.instance,
+            "use": use,
+            "task_id": task_id,
+            "avoid": list(avoid),
+        }
         if attempt_id is not None:
             body["attempt_id"] = attempt_id
         if warm_bootstrap:
@@ -167,7 +198,7 @@ class Scheduler:
             await self.release(lease, "unused")
             raise Wait(30, reason, use)
         self.leases.add(lease.id)
-        if route["kind"] == "proxy" and route["username"]:
+        if route["kind"] == "proxy" and (route["username"] or purpose == "crawl_creator"):
             route["_traffic"] = RelayTraffic(lease.line, purpose, dynamic=lease.dynamic)
         return lease
 
@@ -196,7 +227,7 @@ class Scheduler:
         *,
         listing_result: ListingResult | None = None,
     ) -> None:
-        """归还线路并报告表现；unused 表示租约未经使用。"""
+        """归还线路并原样上报结果，包括静态线路的 transient 和 rate_limited。"""
         self.leases.discard(lease.id)
         if (traffic := lease.route.get("_traffic")) is not None:
             traffic.close()
